@@ -1,18 +1,20 @@
 #!/bin/sh
 # Checks the permissions of Maestro's own NATS users (ADR-015) against a NATS server with the
 # streams and consumers in place: maestro-worker reads the ingest consumers and the last
-# heartbeats, maestro-api only the heartbeats, and neither publishes data, manages streams or
-# consumers, or reads another stream.
+# heartbeats; maestro-api, maestro-alerts and maestro-watchdog only the heartbeats; none of them
+# publishes data or commands, manages streams or consumers, or reads another stream.
 #
-# Usage: check-maestro-users.sh WORKER_SEED_FILE API_SEED_FILE
+# Usage: check-maestro-users.sh WORKER_SEED API_SEED ALERTS_SEED WATCHDOG_SEED
 # Connection: NATS_URL, and NATS_CA when the server uses TLS (the nats CLI's environment).
 # Asking a consumer for a message may deliver one without acking it: it is redelivered after the
 # consumer's ack wait, and the ingest process drops it if it was already written.
 set -u
 
-[ $# -eq 2 ] || { echo "usage: $0 WORKER_SEED_FILE API_SEED_FILE" >&2; exit 64; }
+[ $# -eq 4 ] || { echo "usage: $0 WORKER_SEED API_SEED ALERTS_SEED WATCHDOG_SEED" >&2; exit 64; }
 worker_seed=$1
 api_seed=$2
+alerts_seed=$3
+watchdog_seed=$4
 failures=0
 
 as_user() {
@@ -23,9 +25,10 @@ as_user() {
 }
 as_worker() { as_user maestro-worker "$worker_seed" "$@"; }
 as_api() { as_user maestro-api "$api_seed" "$@"; }
-listen_as_worker() {
-  timeout 3 nats --nkey "$worker_seed" --inbox-prefix "_INBOX_maestro-worker" sub "$1" --count 1
+listen_as() {
+  timeout 3 nats --nkey "$2" --inbox-prefix "_INBOX_$1" sub "$3" --count 1
 }
+listen_as_worker() { listen_as maestro-worker "$worker_seed" "$1"; }
 
 outcome() {
   status=$1
@@ -76,9 +79,6 @@ done
 expect allowed "worker: heartbeat stream info" as_worker req '$JS.API.STREAM.INFO.MAESTRO_HEARTBEAT' ''
 expect allowed "worker: last heartbeat of a server" \
   as_worker req '$JS.API.DIRECT.GET.MAESTRO_HEARTBEAT.maestro.ingest.nobody.heartbeat' ''
-expect allowed "api: heartbeat stream info" as_api req '$JS.API.STREAM.INFO.MAESTRO_HEARTBEAT' ''
-expect allowed "api: last heartbeat of a server" \
-  as_api req '$JS.API.DIRECT.GET.MAESTRO_HEARTBEAT.maestro.ingest.nobody.heartbeat' ''
 
 expect refused "worker: publish maestro.ingest.nobody.metrics" \
   as_worker pub --jetstream maestro.ingest.nobody.metrics '{}'
@@ -91,12 +91,32 @@ expect refused "worker: direct get on MAESTRO_METRICS" \
   as_worker req '$JS.API.DIRECT.GET.MAESTRO_METRICS' "$last_heartbeat"
 expect refused "worker: another consumer of MAESTRO_METRICS" \
   as_worker req '$JS.API.CONSUMER.MSG.NEXT.MAESTRO_METRICS.rogue' "$next_request"
-expect refused "api: publish maestro.ingest.nobody.metrics" \
-  as_api pub --jetstream maestro.ingest.nobody.metrics '{}'
-expect refused "api: list streams" as_api stream ls
+
+# The heartbeat readers: the API, the alerting service and the watchdogs.
+check_heartbeat_reader() {
+  user=$1
+  seed=$2
+  expect allowed "$user: heartbeat stream info" \
+    as_user "$user" "$seed" req '$JS.API.STREAM.INFO.MAESTRO_HEARTBEAT' ''
+  expect allowed "$user: last heartbeat of a server" \
+    as_user "$user" "$seed" req '$JS.API.DIRECT.GET.MAESTRO_HEARTBEAT.maestro.ingest.nobody.heartbeat' ''
+  expect refused "$user: next message of MAESTRO_METRICS/maestro-ingest-metrics" \
+    as_user "$user" "$seed" req '$JS.API.CONSUMER.MSG.NEXT.MAESTRO_METRICS.maestro-ingest-metrics' "$next_request"
+  expect refused "$user: publish maestro.ingest.nobody.metrics" \
+    as_user "$user" "$seed" pub --jetstream maestro.ingest.nobody.metrics '{}'
+  expect refused "$user: publish maestro.cmd.nobody" as_user "$user" "$seed" pub maestro.cmd.nobody '{}'
+  expect refused "$user: subscribe maestro.ingest.>" listen_as "$user" "$seed" 'maestro.ingest.>'
+  expect refused "$user: subscribe another user's inbox" listen_as "$user" "$seed" '_INBOX_maestro-worker.>'
+  expect refused "$user: list streams" as_user "$user" "$seed" stream ls
+  expect refused "$user: direct get on MAESTRO_METRICS" \
+    as_user "$user" "$seed" req '$JS.API.DIRECT.GET.MAESTRO_METRICS' "$last_heartbeat"
+}
+check_heartbeat_reader maestro-api "$api_seed"
+check_heartbeat_reader maestro-alerts "$alerts_seed"
+check_heartbeat_reader maestro-watchdog "$watchdog_seed"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed for Maestro's users"
   exit 1
 fi
-echo "all checks passed for maestro-worker and maestro-api"
+echo "all checks passed for maestro-worker, maestro-api, maestro-alerts and maestro-watchdog"

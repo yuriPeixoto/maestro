@@ -16,7 +16,7 @@ from app import heartbeats, worker_health
 from app.config import settings
 from app.health import router as health_router
 from app.task_health import STATE_DOWN, STATE_OK, TaskRegistry
-from app.worker_health import INGEST_PROCESS, WORKER_PROCESS, ProcessReport
+from app.worker_health import ALERTS_PROCESS, INGEST_PROCESS, WORKER_PROCESS, ProcessReport
 
 _NOW = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
 
@@ -87,9 +87,13 @@ class TestDecodeReports:
 
 @pytest.mark.parametrize(
     ("transport", "expected"),
-    [("redis", ["worker"]), ("both", ["worker", "ingest"]), ("nats", ["worker", "ingest"])],
+    [
+        ("redis", ["worker", "alerts"]),
+        ("both", ["worker", "ingest", "alerts"]),
+        ("nats", ["worker", "ingest", "alerts"]),
+    ],
 )
-def test_the_ingest_process_is_expected_when_the_agents_use_nats(monkeypatch, transport, expected):
+def test_the_ingest_process_is_expected_when_the_agents_use_nats_and_alerts_always(monkeypatch, transport, expected):
     monkeypatch.setattr(settings, "transport", transport)
 
     assert worker_health.expected_processes() == expected
@@ -174,6 +178,7 @@ class TestHealthRoute:
     @pytest.mark.asyncio
     async def test_healthy_when_worker_tasks_and_dependencies_are_fine(self, postgres):
         await _publish(WORKER_PROCESS, _registry())
+        await _publish(ALERTS_PROCESS, _registry(task="alert-evaluator"))
 
         resp = _client().get("/health")
 
@@ -181,7 +186,7 @@ class TestHealthRoute:
         body = resp.json()
         assert body["status"] == "healthy"
         assert body["dependencies"] == {"redis": "ok", "clickhouse": "ok", "postgres": "ok"}
-        assert [t["name"] for t in body["tasks"]] == ["worker", "metrics-consumer"]
+        assert [t["name"] for t in body["tasks"]] == ["worker", "metrics-consumer", "alerts", "alert-evaluator"]
 
     @pytest.mark.asyncio
     async def test_503_when_the_worker_published_nothing(self, postgres):
@@ -190,7 +195,19 @@ class TestHealthRoute:
         assert resp.status_code == 503
         assert resp.json()["tasks"] == [
             {"name": "worker", "state": STATE_DOWN, "watched": True, "restarts": 0, "seconds_since_beat": None},
+            {"name": "alerts", "state": STATE_DOWN, "watched": True, "restarts": 0, "seconds_since_beat": None},
         ]
+
+    @pytest.mark.asyncio
+    async def test_503_when_the_alerting_service_published_nothing(self, postgres):
+        await _publish(WORKER_PROCESS, _registry())
+
+        resp = _client().get("/health")
+
+        assert resp.status_code == 503
+        assert resp.json()["tasks"][-1] == {
+            "name": "alerts", "state": STATE_DOWN, "watched": True, "restarts": 0, "seconds_since_beat": None,
+        }
 
     @pytest.mark.asyncio
     async def test_503_when_a_watched_worker_task_is_down(self, postgres):
@@ -219,6 +236,7 @@ class TestHealthRoute:
         monkeypatch.setattr(heartbeats, "NatsHeartbeats", _Nats)
         await _publish(WORKER_PROCESS, _registry())
         await _publish(INGEST_PROCESS, _registry(task="maestro-ingest-metrics"))
+        await _publish(ALERTS_PROCESS, _registry(task="alert-evaluator"))
         try:
             resp = _client().get("/health")
         finally:
@@ -227,4 +245,6 @@ class TestHealthRoute:
         assert resp.status_code == 503
         body = resp.json()
         assert body["dependencies"]["nats"] == "down"
-        assert [t["name"] for t in body["tasks"]] == ["worker", "metrics-consumer", "ingest", "maestro-ingest-metrics"]
+        assert [t["name"] for t in body["tasks"]] == [
+            "worker", "metrics-consumer", "ingest", "maestro-ingest-metrics", "alerts", "alert-evaluator",
+        ]

@@ -18,6 +18,12 @@ they last heard):
 
 Before a line is queued its `notified_state` is written with another compare-and-set, so
 two evaluators never send it twice.
+
+The evaluator runs in the alerting service (app.alert_service). Rules, channels, silences,
+maintenance and server groups come from its cache (app.alert_cache), which Postgres keeps
+current through LISTEN/NOTIFY; the state is read from Postgres every cycle. When Postgres
+cannot be reached the evaluator keeps going on the cache and the state it last read, in
+memory, and writes what changed back when Postgres returns (app.alert_memory).
 """
 from __future__ import annotations
 
@@ -31,6 +37,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from app import alert_outbox, alert_store, db, heartbeats, maintenance, notification_retries, server_store
+from app.alert_cache import AlertCache
+from app.alert_memory import MemoryStates, PostgresStates, StateStore
 from app.alert_outbox import Outgoing
 from app.alert_store import (
     STATE_FIRING,
@@ -46,12 +54,14 @@ from app.default_rules import ensure_global_default_rules
 from app.heartbeats import HeartbeatSource
 from app.delivery import KIND_DATA_BACK, KIND_FIRING, KIND_NO_DATA, KIND_REMINDER, KIND_RESOLVED, Line
 from app.notification_text import alert_text, data_back_text, late_suffix, no_data_text, reminder_text
-from app.quiet import QuietNow, quiet_now
+from app.quiet import QuietNow
 from app.rule_values import HEARTBEAT_AGE_METRIC, current_rule_value, heartbeat_age_seconds
 
 logger = logging.getLogger(__name__)
 
 EVAL_INTERVAL_SECONDS = 30
+# Longer than this to check or take the lock counts as Postgres being unreachable.
+LOCK_CHECK_TIMEOUT_SECONDS = 10
 MAINTENANCE_EXTEND_SECONDS = 3600
 # A metric missing now is "no data" only if the server sent it in this lookback: one never
 # collected (a typo in the rule, a metric this agent does not send) has nothing that stopped.
@@ -74,17 +84,39 @@ _CALM = "calm"
 async def run_alert_evaluator(
     reader: ClickHouseReader,
     writer: ClickHouseWriter,
+    cache: AlertCache,
     on_cycle: Callable[[], None] = lambda: None,
 ) -> None:
+    """Judge every EVAL_INTERVAL_SECONDS until cancelled.
+
+    With Postgres reachable: only while holding the advisory lock, state by compare-and-set
+    there. Without it: from the cached configuration and the state last read, in memory
+    (app.alert_memory), written back once Postgres answers again.
+    """
     beats = heartbeats.source()
     lock = db.AdvisoryLock(EVALUATOR_LOCK_KEY)
     standing_by = False
+    memory: MemoryStates | None = None
     try:
         logger.info("alert_evaluator: started (interval=%ds)", EVAL_INTERVAL_SECONDS)
         while True:
             await asyncio.sleep(EVAL_INTERVAL_SECONDS)
             try:
-                if not await lock.hold():
+                # A dropped network can leave the lock's connection hanging rather than failing.
+                held = await asyncio.wait_for(lock.hold(), timeout=LOCK_CHECK_TIMEOUT_SECONDS)
+            except Exception as exc:
+                if memory is None:
+                    logger.warning("alert_evaluator: Postgres unreachable (%s); judging from the cached configuration", exc)
+                    memory = MemoryStates(cache.states)
+                try:
+                    await _evaluate_from_cache(reader, writer, beats, cache, memory)
+                except Exception as exc:
+                    logger.error("alert_evaluator: evaluation cycle without Postgres failed: %s", exc)
+                    continue
+                on_cycle()
+                continue
+            try:
+                if not held:
                     if not standing_by:
                         logger.warning("alert_evaluator: another evaluator holds the lock; standing by")
                         standing_by = True
@@ -93,13 +125,27 @@ async def run_alert_evaluator(
                 if standing_by:
                     logger.info("alert_evaluator: took the lock; evaluating")
                     standing_by = False
-                await _evaluate_all(reader, writer, beats)
+                if memory is not None:
+                    await _write_back(memory)
+                    memory = None
+                await _evaluate_all(reader, writer, beats, cache)
             except Exception as exc:
                 logger.error("alert_evaluator: evaluation cycle failed: %s", exc)
                 continue
             on_cycle()
     finally:
         await lock.release()
+
+
+async def _write_back(memory: MemoryStates) -> None:
+    if not memory.pending:
+        logger.info("alert_evaluator: Postgres is back; nothing changed meanwhile")
+        return
+    result = await memory.write_back()
+    logger.info(
+        "alert_evaluator: Postgres is back; %d alert states written, %d kept as Postgres had them, %d deliveries"
+        " queued for retry", result.written, result.kept_by_postgres, result.retries,
+    )
 
 
 @dataclass
@@ -110,21 +156,27 @@ class _Cycle:
     # Servers whose heartbeat is older than the offline limit.
     offline: set[str] = field(default_factory=set)
     outgoing: list[Outgoing] = field(default_factory=list)
+    # Where state changes go: Postgres, or memory while Postgres is away.
+    store: StateStore = field(default_factory=PostgresStates)
 
 
-_last_extension: float | None = None
+_last_housekeeping: float | None = None
 
 
-async def _extend_maintenance() -> None:
-    """Keep the weekly windows' occurrences written ahead, at most once an hour."""
-    global _last_extension
+async def _housekeeping(force: bool) -> bool:
+    """On the first cycle with Postgres and then at most once an hour: store the default rules if
+    they never were, and keep the weekly maintenance windows' occurrences written ahead.
+    True when it wrote something."""
+    global _last_housekeeping
     now = time.monotonic()
-    if _last_extension is not None and now - _last_extension < MAINTENANCE_EXTEND_SECONDS:
-        return
-    _last_extension = now
+    if not force and _last_housekeeping is not None and now - _last_housekeeping < MAINTENANCE_EXTEND_SECONDS:
+        return False
+    _last_housekeeping = now
+    stored_defaults = await ensure_global_default_rules()
     added = await maintenance.extend_weekly_windows()
     if added:
         logger.info("alert_evaluator: %d maintenance occurrences written ahead", added)
+    return stored_defaults or added > 0
 
 
 async def _offline_servers(beats: HeartbeatSource, server_ids: list[str], now: datetime) -> set[str]:
@@ -137,24 +189,59 @@ async def _offline_servers(beats: HeartbeatSource, server_ids: list[str], now: d
     return offline
 
 
-async def _evaluate_all(reader: ClickHouseReader, writer: ClickHouseWriter, beats: HeartbeatSource) -> None:
+async def _evaluate_all(
+    reader: ClickHouseReader, writer: ClickHouseWriter, beats: HeartbeatSource, cache: AlertCache,
+) -> None:
+    """A cycle with Postgres: configuration from the cache, state from Postgres."""
     server_ids = sorted(await beats.all())
     if not server_ids:
         return
-    await server_store.register_servers(server_ids)
-    await ensure_global_default_rules()
-    await _extend_maintenance()
-    quiet, labels, offline = await asyncio.gather(
-        quiet_now(), server_store.labels(server_ids), _offline_servers(beats, server_ids, _now()),
+    first = not cache.loaded_from_postgres
+    wrote = await _housekeeping(force=first)
+    unknown = first or any(not cache.config.knows(server_id) for server_id in server_ids)
+    if unknown:
+        await server_store.register_servers(server_ids)
+    if wrote or unknown:
+        # The trigger tells the listener too, but this cycle should already judge a new server
+        # with its group and with the default rules just stored, not wait for the notification.
+        await cache.reload()
+    config = cache.config
+    now = _now()
+    items = await alert_store.with_states(config.rules_for(server_ids))
+    cache.remember(items)
+    cycle = _Cycle(config.quiet_at(now), config.labels_of(server_ids), await _offline_servers(beats, server_ids, now))
+    await _judge(items, reader, writer, beats, cycle)
+    alert_outbox.send_soon(cycle.outgoing, writer, cycle.labels, config.channels_reaching)
+    notification_retries.run_soon(writer)
+
+
+async def _evaluate_from_cache(
+    reader: ClickHouseReader, writer: ClickHouseWriter, beats: HeartbeatSource, cache: AlertCache, memory: MemoryStates,
+) -> None:
+    """A cycle without Postgres: configuration from the cache, state in memory. New servers are
+    judged by the global rules; failed deliveries wait in memory for Postgres."""
+    server_ids = sorted(await beats.all())
+    if not server_ids:
+        return
+    config = cache.config
+    now = _now()
+    items = memory.items(config.rules_for(server_ids))
+    cycle = _Cycle(
+        config.quiet_at(now), config.labels_of(server_ids), await _offline_servers(beats, server_ids, now), store=memory,
     )
-    cycle = _Cycle(quiet, labels, offline)
-    for item in await alert_store.rules_to_evaluate(server_ids):
+    await _judge(items, reader, writer, beats, cycle)
+    alert_outbox.send_soon(cycle.outgoing, writer, cycle.labels, config.channels_reaching, memory.keep_for_retry)
+
+
+async def _judge(
+    items: list[RuleToEvaluate], reader: ClickHouseReader, writer: ClickHouseWriter, beats: HeartbeatSource,
+    cycle: _Cycle,
+) -> None:
+    for item in items:
         try:
             await _evaluate_rule(item, reader, writer, beats, cycle)
         except Exception as exc:
             logger.error("alert_evaluator: rule %s on %s failed: %s", item.rule.rule_id, item.server_id, exc)
-    alert_outbox.send_soon(cycle.outgoing, writer, cycle.labels)
-    notification_retries.run_soon(writer)
 
 
 def _now() -> datetime:
@@ -246,7 +333,7 @@ async def _evaluate_rule(
     if target is not None:
         new = _moved(state, target, now)
         event = _event(rule, server_id, value, target, now)
-        version = await alert_store.change_state(rule.rule_id, server_id, state, new, event.event_id, at=now)
+        version = await cycle.store.change_state(rule.rule_id, server_id, state, new, event.event_id, now)
         if version is None:
             logger.info("alert_evaluator: rule %s on %s changed elsewhere; skipping", rule.rule_id, server_id)
             return
@@ -342,7 +429,7 @@ async def _announce(
     line, telling = found
     if state.version is None:
         return
-    if await alert_store.mark_notified(rule.rule_id, server_id, state.version, telling, now) is None:
+    if await cycle.store.mark_notified(rule.rule_id, server_id, state.version, telling, now) is None:
         logger.info("alert_evaluator: rule %s on %s announced elsewhere; skipping", rule.rule_id, server_id)
         return
     cycle.outgoing.append(Outgoing(line, item.group_id))

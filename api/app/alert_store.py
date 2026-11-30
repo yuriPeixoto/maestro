@@ -476,13 +476,18 @@ async def rules_to_evaluate(server_ids: list[str]) -> list[RuleToEvaluate]:
         for server_id, group_id in groups.items()
         for rule in rule_scope.effective(candidates, server_id, group_id)
     ]
+    return await with_states(pairs)
+
+
+async def with_states(pairs: list[tuple[AlertRule, str, int | None]]) -> list[RuleToEvaluate]:
+    """Each (rule, server, group) with where it stands now (a fresh state when it has no row)."""
     if not pairs:
         return []
     async with db.session() as s:
         rows = await s.scalars(
             select(AlertStateRow).where(
                 AlertStateRow.rule_id.in_({rule.rule_id for rule, _server, _group in pairs}),
-                AlertStateRow.server_id.in_(server_ids),
+                AlertStateRow.server_id.in_({server_id for _rule, server_id, _group in pairs}),
             )
         )
         states = {(row.rule_id, row.server_id): row for row in rows}
@@ -543,6 +548,34 @@ async def mark_notified(rule_id: UUID, server_id: str, version: int, notified_st
         return await _compare_and_set(
             s, rule_id, server_id, version, {"notified_state": notified_state, "last_notified_at": at},
         )
+
+
+async def restore_state(rule_id: UUID, server_id: str, read_version: int | None, state: AlertState) -> int | None:
+    """Write what the evaluator decided while Postgres was away, if the row is still at the
+    version it last read (compare and set). None: someone changed it meanwhile, which wins."""
+    values = {
+        "state": state.state,
+        "last_fired_at": state.last_fired_at,
+        "last_resolved_at": state.last_resolved_at,
+        "last_event_id": state.last_event_id,
+        "changed_at": state.changed_at,
+        "notified_state": state.notified_state,
+        "last_notified_at": state.last_notified_at,
+        "acknowledged_at": state.acknowledged_at,
+        "acknowledged_by": state.acknowledged_by,
+    }
+    async with db.session() as s:
+        if read_version is None:
+            # Never read: a row may still exist untouched (version 0, written with a server rule).
+            statement = insert(AlertStateRow).values(rule_id=rule_id, server_id=server_id, version=1, **values)
+            return await s.scalar(
+                statement.on_conflict_do_update(
+                    index_elements=["rule_id", "server_id"],
+                    set_={"version": 1, **values},
+                    where=AlertStateRow.version == 0,
+                ).returning(AlertStateRow.version)
+            )
+        return await _compare_and_set(s, rule_id, server_id, read_version, values)
 
 
 class NotOpen(Exception):

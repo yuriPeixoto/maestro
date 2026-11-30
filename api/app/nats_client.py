@@ -2,7 +2,7 @@
 
 Each process connects as one of Maestro's users, whose credential (an NKey seed file) only
 reaches what that process needs: `maestro-worker` reads the ingest consumers and the last
-heartbeats, `maestro-api` only the heartbeats. A user may only subscribe to its own reply inbox,
+heartbeats, `maestro-api` and `maestro-alerts` only the heartbeats. A user may only subscribe to its own reply inbox,
 `_INBOX_<user>`, so the connection sets that prefix. Streams and consumers are infrastructure
 (`deploy/nats/`): no Maestro process creates or changes them.
 """
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 WORKER_USER = "maestro-worker"
 API_USER = "maestro-api"
+ALERTS_USER = "maestro-alerts"
 
 METRICS_STREAM = "MAESTRO_METRICS"
 LOGS_STREAM = "MAESTRO_LOGS"

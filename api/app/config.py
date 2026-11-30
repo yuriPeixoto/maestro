@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     # processes share maestro-worker, the API reads heartbeats as maestro-api.
     nats_worker_nkey_file: str = "/etc/maestro/nats-worker.nk"
     nats_api_nkey_file: str = "/etc/maestro/nats-api.nk"
+    # The alerting service (python -m app.alert_service) reads heartbeats as maestro-alerts.
+    nats_alerts_nkey_file: str = "/etc/maestro/nats-alerts.nk"
+
+    # Alerting service: its copy of the alert configuration and the last alert state, read when it
+    # starts without Postgres (app.alert_cache). Empty keeps it in memory only.
+    alerts_cache_file: str = "/var/lib/maestro/alerts/cache.json"
 
     # Installation name shown in the interface; empty hides it
     client_name: str = ""
@@ -92,6 +98,8 @@ class Settings(BaseSettings):
     # leave its chat_id empty to use the default one.
     telegram_bot_token: str = ""
     telegram_default_chat_id: str = ""
+    # The Bot API's address; only a test points it elsewhere.
+    telegram_api_url: str = "https://api.telegram.org"
 
     # Language of notification texts: "pt-BR" or "en"
     notification_language: str = "pt-BR"
