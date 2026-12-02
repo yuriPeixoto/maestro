@@ -41,6 +41,22 @@ history.
 - Maestro's own NATS users: `maestro-worker` (the ingest consumers and the last heartbeats) and `maestro-api` (the
   last heartbeats). The consumers are defined in `deploy/nats/consumers/` and created by `create-streams.sh`;
   `check-maestro-users.sh` checks both users, in CI too.
+- The alerting service (`python -m app.alert_service`) judges the rules and sends the notifications, apart from
+  the worker, so it can run on the NATS host and outlive the API host. Its configuration (rules, channels,
+  silences, maintenance, server groups and labels) is a cache reloaded as soon as Postgres notifies a change
+  (triggers from Alembic revision 0007, LISTEN/NOTIFY), and kept in a file (`MAESTRO_ALERTS_CACHE_FILE`).
+- Without Postgres the alerting service keeps judging from that cache, with the alert state in memory, and writes
+  what changed back when Postgres returns; a row changed meanwhile keeps what Postgres has.
+- The alerting service's own `GET /health` (`MAESTRO_ALERTS_HEALTH_LISTEN`), answered without Postgres, for a
+  watchdog on another host.
+- Watchdog targets through NATS: `nats:` (the server and JetStream answer) and `heartbeat:<server>` (that server's
+  last heartbeat is recent), as the `maestro-watchdog` user; `WATCHDOG_NATS_*` and `WATCHDOG_HEARTBEAT_MAX_AGE`.
+  One watchdog per host, each watching the other (docs/watchdog.md).
+- The agent listens on `maestro.cmd.<server>` and answers every command "not allowed": the list of actions is
+  empty. `check-permissions.sh` checks that a server cannot send a command and can answer one.
+- NATS users `maestro-alerts` and `maestro-watchdog` (the last heartbeats only), checked by
+  `check-maestro-users.sh`.
+- A failure drill for the development stack (`scripts/drill/`): the API host, the NATS host or Postgres down.
 
 ### Changed
 - Heartbeats are read from Redis, from the `MAESTRO_HEARTBEAT` stream (direct get) or the newest of both,
@@ -50,6 +66,10 @@ history.
   process. `/health` lists the worker and, with NATS, the ingest process, and checks Postgres (and NATS) as
   dependencies. Alembic revision 0006.
 - `DELETE /agents/{server_id}` marks the agent as deregistered instead of deleting it.
+- The worker no longer judges alerts: run the alerting service, or nothing is sent. `/health` expects its
+  report (`alerts`). Default rules, maintenance occurrences and new servers are written by it.
+- Postgres connections give up after 10 s instead of asyncpg's 60 s.
+- `MAESTRO_TELEGRAM_API_URL` (default the public Bot API), for tests.
 
 ## [0.3.1] — 2026-11-11
 

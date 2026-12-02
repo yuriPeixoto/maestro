@@ -6,8 +6,10 @@
 # Usage: render-users.sh ADMIN_PUBLIC_KEY NAME=PUBLIC_KEY [NAME=PUBLIC_KEY ...] > users.conf
 #
 # NAME is one of Maestro's users or a monitored server:
-#   maestro-worker  the worker and ingest processes: read the ingest consumers and the last heartbeats
-#   maestro-api     the API: reads the last heartbeats
+#   maestro-worker    the worker and ingest processes: read the ingest consumers and the last heartbeats
+#   maestro-api       the API: reads the last heartbeats
+#   maestro-alerts    the alerting service: reads the last heartbeats
+#   maestro-watchdog  the watchdogs: read the last heartbeats
 #   anything else   the server id the agent reports (its hostname); it becomes one NATS subject
 #                   token, so it must match [a-z0-9_-]+
 # Public keys come from `nk -inkey <seed file> -pubout`.
@@ -84,14 +86,14 @@ render_worker() {
 EOF
 }
 
-render_api() {
+render_heartbeat_reader() {
   cat <<EOF
-      # maestro-api: reads the last heartbeats. Nothing else.
+      # $1: reads the last heartbeats. Nothing else.
       {
-        nkey: $1
+        nkey: $2
         permissions: {
           publish: { allow: [$heartbeat_reads] }
-          subscribe: { allow: ["_INBOX_maestro-api.>"] }
+          subscribe: { allow: ["_INBOX_$1.>"] }
         }
       }
 EOF
@@ -102,7 +104,7 @@ for pair in "$@"; do
   key=${pair#*=}
   case $name in
     maestro-worker) render_worker "$key"; continue ;;
-    maestro-api) render_api "$key"; continue ;;
+    maestro-api | maestro-alerts | maestro-watchdog) render_heartbeat_reader "$name" "$key"; continue ;;
   esac
   cat <<EOF
       # $name: publishes maestro.ingest.$name.>, hears maestro.cmd.$name, answers what it was asked.

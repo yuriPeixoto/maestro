@@ -117,6 +117,18 @@ API host, and lets each host watch the other. The transport has to:
   one, so a second evaluator later is configuration, not code.
 - Redis stays until 1.0.0 for the parallel run; the agent publishes to both in 0.4.0.
 
+## Update (2026-12-02): the alerting service
+
+Stage 15 put the evaluator in a process of its own (`app.alert_service`), meant for the NATS host. It reads the
+heartbeats as `maestro-alerts`; the watchdogs read them as `maestro-watchdog`; both users may only read the last
+heartbeats. The "lease" of the consequences above is the evaluator's Postgres advisory lock, and the delivery key is
+the compare-and-set on `alert_state.notified_state` written before a line is queued: two evaluators with Postgres
+never send the same line. Without Postgres the service keeps judging from a cached configuration (LISTEN/NOTIFY,
+a file for restarts) with the state in memory, written back with a compare-and-set when Postgres returns; there is
+no lock then, so only one alerting service may run until a second evaluator gets a lease that does not depend on
+Postgres (deferred, together with a NATS cluster). The agent answers `maestro.cmd.<server>` from a closed list of
+actions, empty for now.
+
 ## Alternatives considered
 
 - **Keep Redis Streams and expose Redis on the network.** No ACL per stream key prefix that maps cleanly to a

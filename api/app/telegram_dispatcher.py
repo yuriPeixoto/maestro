@@ -11,7 +11,8 @@ import httpx
 from app.config import settings
 from app.delivery import DeliveryFailed, Notification, post_json
 
-_API_URL = "https://api.telegram.org/bot{token}/sendMessage"
+def _send_url() -> str:
+    return f"{settings.telegram_api_url.rstrip('/')}/bot{settings.telegram_bot_token}/sendMessage"
 
 
 def is_configured() -> bool:
@@ -29,4 +30,4 @@ async def send(config: dict, notification: Notification, client: httpx.AsyncClie
     if not chat_id:
         raise DeliveryFailed("no chat_id")
     payload = {"chat_id": chat_id, "text": notification.text, "disable_web_page_preview": True}
-    await post_json(client, _API_URL.format(token=settings.telegram_bot_token), payload, "telegram")
+    await post_json(client, _send_url(), payload, "telegram")

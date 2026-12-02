@@ -14,7 +14,7 @@ Part of a small ecosystem of the author's open-source ops tools: **Orquestra** (
 ```
 maestro/
 ├── agent/      # Go 1.27 — collector binary (cmd/agent) and the external watchdog (cmd/watchdog)
-├── api/        # Python 3.14 + FastAPI — ingestion, alerts, ML, REST API
+├── api/        # Python 3.14 + FastAPI — ingestion, the alerting service, ML, REST API
 ├── frontend/   # React + Vite + Tailwind + ECharts + TanStack Query + Zustand
 ├── migrations/ # ClickHouse SQL migrations
 └── docs/       # roadmap.md, deployment.md, adrs/
@@ -27,16 +27,20 @@ maestro/
                      │                    └→ events → Postgres (agents, packages, DB connections)
                      └ MAESTRO_HEARTBEAT: last heartbeat per server, read by direct get (app.heartbeats)
                                     ↓
-                        [worker: alert evaluator] → Telegram / webhook / Slack / email
+        [alerting service: evaluator, cached config] → Telegram / webhook / Slack / email
                                     ↓
               [worker: seasonal baseline, disk trend] → anomaly scores and episodes, forecasts
 
-[API: HTTP only] ← dashboard        [Watchdog, on another host] → polls /health → Telegram
+[API: HTTP only] ← dashboard
+[Watchdogs, one per host] → the other host's /health, nats:, heartbeat:<server> → Telegram
+[Agent] ← maestro.cmd.<server> (request/reply; no action allowed yet, every command answered "not allowed")
 ```
 
-Three processes: `app.main` (API, HTTP only), `app.worker` (`python -m app.worker`: the Redis consumers,
-alert evaluator and scheduled jobs; run exactly one) and `app.ingest` (`python -m app.ingest`: the NATS
-consumers; needs ClickHouse, Postgres and NATS, not Redis, so it can run on the API host or the NATS host).
+Four processes: `app.main` (API, HTTP only), `app.worker` (`python -m app.worker`: the Redis consumers and
+scheduled jobs; run exactly one), `app.ingest` (`python -m app.ingest`: the NATS consumers; needs ClickHouse,
+Postgres and NATS, not Redis, so it can run on the API host or the NATS host) and `app.alert_service`
+(`python -m app.alert_service`: the alert evaluator, outbox and retries; needs ClickHouse, NATS and Postgres, keeps
+going without Postgres; meant for the NATS host; run one).
 `MAESTRO_TRANSPORT` (`redis`, `nats`, `both`, like the agent's) says which paths are read: the worker's Redis
 consumers run unless it is `nats`, the ingest process unless it is `redis`. Each task runs under
 `task_health.supervise`, which restarts it; the consumers and the evaluator beat after each good cycle. Each
@@ -53,9 +57,18 @@ line, so an id Redis itself claimed is still written there. Heartbeats: `heartbe
 `MAESTRO_HEARTBEAT` or the newest of both; every reader gets the same JSON (`heartbeat.heartbeat_state`).
 
 Alerting: rules, channels and alert state in Postgres through `alert_store.py`; events (`alert_events`) and
-deliveries (`notification_log`) in ClickHouse. `alert_evaluator.py` runs behind a Postgres advisory lock and
-changes a rule's state with a compare-and-set on `alert_state.version` before notifying, so an alert fires once
-even with two evaluators. `rule_values.py` (`heartbeat_age_seconds` comes from `app.heartbeats`, the rest from ClickHouse).
+deliveries (`notification_log`) in ClickHouse. `alert_evaluator.py` runs in the alerting service behind a Postgres
+advisory lock and changes a rule's state with a compare-and-set on `alert_state.version` before notifying, so an
+alert fires once even with two evaluators. Its configuration (rules, channels, silences, maintenance occurrences,
+groups, labels) is `alert_config.AlertConfig`, a snapshot with pure lookups, held by `alert_cache.AlertCache`:
+reloaded when Postgres notifies `maestro_alert_config` (statement triggers from Alembic 0007 on those tables; a
+new configuration table needs its trigger), after a reconnect and every 10 min, and written to a file with the
+last alert state read. The state is read from Postgres every cycle (`alert_store.with_states`). When the lock
+check fails (Postgres unreachable) the evaluator judges from the cache with `alert_memory.MemoryStates` (same
+compare-and-set rules, in memory; failed deliveries held there) and, once Postgres answers, writes each changed
+state back with `alert_store.restore_state` (compare-and-set against the version it read; a row at version 0 counts
+as untouched; a row that moved wins). `alert_health.py` answers the service's own `GET /health`
+(`MAESTRO_ALERTS_HEALTH_LISTEN`) without Postgres, for the watchdog on the API host. `rule_values.py` (`heartbeat_age_seconds` comes from `app.heartbeats`, the rest from ClickHouse).
 Rules, channels and silences belong to a place (`global`, a group, a server; ADR-013): per metric and severity
 the most specific rule wins (`rule_scope.py`, pure), channels add up, and `alert_state` is keyed by rule and
 server. `default_rules.py` stores the five defaults once as global rules (from the `health_status` limits) and
@@ -69,11 +82,12 @@ back by a silence is told when it ends), writing it with a compare-and-set befor
 repeats every `cooldown_minutes` until acknowledged (`open_alerts.py`, `alerts.acknowledge`). ML rules fire on an
 anomaly episode open for 5+ minutes. `alert_outbox.py` sends one message per server and channel per cycle;
 `notification_retries.py` retries failed deliveries (1 to 32 minutes, then gives up) and drops a retry whose
-alerts changed since. `notification_dispatcher.py` writes one `notification_log` row per delivery and alert.
+alerts changed since. Telegram goes straight to the Bot API (`MAESTRO_TELEGRAM_API_URL` is changed only by tests
+and the drill). `notification_dispatcher.py` writes one `notification_log` row per delivery and alert.
 Deleting a rule or channel sets `deleted_at`. Failure reasons never carry a URL or token; httpx logs at WARNING
 for that reason.
 
-Servers: `servers` (filled from the heartbeats by the worker), `server_groups`, a shared `label` (admins,
+Servers: `servers` (filled from the heartbeats by the alerting service), `server_groups`, a shared `label` (admins,
 `servers.manage`, shown beside the hostname in notifications) and `server_nicknames` (per account, any role, not
 audited). The hostname stays the identity; the dashboard names a server through `useServerName` (nickname,
 label, hostname).
@@ -86,7 +100,7 @@ to a viewer, and checks each role on the sensitive routes. The only exceptions a
 Accounts are deactivated, never deleted. Audit: a trigger (`maestro_audit_row`) logs row changes on `users`,
 `alert_rules`, `alert_channels`, `servers`, `server_groups`, `alert_silences` and `maintenance_windows`; `db.session(audit_action)` passes the caller (set by `get_current_user`
 in a contextvar) and an action name to it through `SET LOCAL`; the worker signs as `audit.WORKER_ACTOR`
-(`maestro-worker`), which the trigger only takes from the API's database user. The screen describes each entry's
+(`maestro-worker`, also used by the alerting service), which the trigger only takes from the API's database user. The screen describes each entry's
 target from the entry's own row (`audit.target_as_it_was`). `app.audit.record()` writes events that change
 no row. `audit_log` is append-only. A new audited table needs its trigger in the migration.
 
@@ -94,7 +108,8 @@ no row. `audit_log` is append-only. A new audited table needs its trigger in the
 
 | Component | Technology | Role |
 |-----------|-----------|------|
-| Agent | Go 1.27 | Collect metrics/logs/inventory; `internal/transport` sends to Redis Streams, NATS JetStream or both (`transport` in `agent.yaml`); NATS messages wait in a disk queue (`internal/diskqueue`) until acked |
+| Agent | Go 1.27 | Collect metrics/logs/inventory; `internal/transport` sends to Redis Streams, NATS JetStream or both (`transport` in `agent.yaml`); NATS messages wait in a disk queue (`internal/diskqueue`) until acked; `transport/commands.go` answers `maestro.cmd.<server>` from a closed, empty action list |
+| Watchdog | Go 1.27 | `cmd/watchdog`: HTTP targets and, through NATS as `maestro-watchdog`, `nats:` and `heartbeat:<server>` targets (`internal/watchdog`) |
 | API | Python 3.14, FastAPI, nats-py | Consume streams, write ClickHouse, alerts, ML, REST API |
 | Storage | ClickHouse | Telemetry (MergeTree, hourly rollup in `metrics_hourly`) and history (alert events, deliveries, anomaly episodes) |
 | Config & state | Postgres 16, SQLAlchemy 2 async + asyncpg, Alembic | Accounts and roles, login lockout, audit log, servers and groups, alert rules, channels, alert state, silences and maintenance (ADR-011 to ADR-013); process health, ingested message ids, agent registry, package snapshots and DB connection lists (ADR-015) |
@@ -133,7 +148,8 @@ no row. `audit_log` is append-only. A new audited table needs its trigger in the
   server's identity (`maestro.ingest.<server>.*`), one NKey per server, permissions checked in CI
   (`docker compose run --rm nats-check`). Heartbeats move to the `MAESTRO_HEARTBEAT` stream, worker health to Postgres.
   Streams and the ingest consumers are infrastructure (`deploy/nats/`); Maestro's own users are `maestro-worker`
-  (the ingest consumers and the heartbeats) and `maestro-api` (the heartbeats), each with its `_INBOX_<user>` prefix.
+  (the ingest consumers and the heartbeats), `maestro-api`, `maestro-alerts` and `maestro-watchdog` (the heartbeats
+  only), each with its `_INBOX_<user>` prefix. Nobody may publish commands yet.
   The agent's collectors hand data to a `transport.Sink`; the Router gives each message one id (UUIDv7) for every
   backend, so `both` sends the same id twice (`Nats-Msg-Id` on NATS, `msg_id` on Redis). Envelope in `docs/nats.md`
 - **On-premise first**: no external cloud dependencies
@@ -209,6 +225,15 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every PR and on `main`.
 - Alerting only understands numeric-threshold/ML rules; log-pattern rules and an Aegis ticket
   dispatcher are needed for #85.
 - Grouping covers one 30-second evaluation cycle: a burst spread over several cycles is several messages.
+- **One alerting service, no redundancy yet.** With its host down no alert is judged (the watchdog on the other
+  host reports it). Without Postgres there is no advisory lock, so a second service would send twice; a second
+  evaluator with a lease and a NATS cluster are deferred. A service that never read the alert state (started with
+  Postgres already down and no cache file) may repeat a message the channels already had; write-back logs it.
+- While Postgres is away nobody can acknowledge, and a server seen for the first time is judged by global rules.
+- The NATS host's loss stops ingestion for every server; the agents' disk buffers hold it until NATS returns.
+- A "no data" held back while its server had no heartbeat is announced when the server returns, with the text
+  "during a silence or maintenance"; and two rules with the same metric (disk warning and critical) read as two
+  identical lines.
 - The 0.1.0 alert tables in ClickHouse (`alert_rules`, `alert_channels`) and Redis keys (`maestro:alert_state:*`,
   `maestro:default_rules_applied`) are no longer read; they stay until an installation has run 0.2.0 for a while.
 - No URL routing in the frontend (view state lives in `useState`), so alerts cannot deep-link to a chart.
@@ -233,7 +258,7 @@ They read this file, so project-specific rules belong here:
 ## Key Docs
 
 - `docs/roadmap.md` — phased roadmap with issues per phase
-- `docs/deployment.md` — bare-metal deployment (systemd), alert channels, `/health`
-- `docs/watchdog.md` — the external watchdog
+- `docs/deployment.md` — bare-metal deployment (systemd), the alerting service, alert channels, `/health`, the failure drill (`scripts/drill/`)
+- `docs/watchdog.md` — the watchdogs: HTTP and NATS targets, one per host watching the other
 - `docs/nats.md` — the NATS server (ADR-015): install, keys, streams, permission check; files in `deploy/nats/`
 - `docs/adrs/` — architecture decision records (001–007 and 009–015; 008 was an operations note and was removed; 010 supersedes 005)

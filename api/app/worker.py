@@ -1,9 +1,9 @@
-"""Maestro worker: stream consumers, the alert evaluator and the scheduled jobs.
+"""Maestro worker: the Redis stream consumers and the scheduled jobs.
 
 Runs apart from the API (`python -m app.worker`), so a job that hogs the CPU or
 hangs cannot stall the HTTP side, and the API keeps answering while the worker
-restarts. Run exactly one: the consumers share one consumer name. A second alert
-evaluator would stand by anyway, behind a Postgres advisory lock (alert_evaluator).
+restarts. Run exactly one: the consumers share one consumer name. Alerts are judged and
+sent by the alerting service (app.alert_service), which can run on another host.
 
 Each task is restarted when it stops (task_health.supervise). Every few seconds the
 worker writes how its tasks are doing to Postgres, where the API's /health reads it.
@@ -22,7 +22,6 @@ import signal
 import redis.asyncio as aioredis
 
 from app import audit, db, dedup, heartbeats, nats_client, worker_health
-from app.alert_evaluator import EVAL_INTERVAL_SECONDS, run_alert_evaluator
 from app.clickhouse import ClickHouseReader, ClickHouseWriter, create_client
 from app.config import settings
 from app.anomaly_job import CYCLE_SECONDS as ANOMALY_CYCLE_SECONDS
@@ -40,9 +39,8 @@ from app.vulnerabilities import run_vulnerability_scanner
 logger = logging.getLogger(__name__)
 
 # A consumer beats at least once per blocking read (5–10 s); two minutes without
-# one means its inserts keep failing. The evaluator gets five of its cycles.
+# one means its inserts keep failing.
 _CONSUMER_STALE_SECONDS = 120
-_EVALUATOR_STALE_SECONDS = EVAL_INTERVAL_SECONDS * 5
 # The daily refit runs in the ML child process and can take a few cycles.
 _ANOMALY_STALE_SECONDS = ANOMALY_CYCLE_SECONDS * 10
 
@@ -81,7 +79,6 @@ async def run_worker(stop: asyncio.Event) -> None:
     ] if settings.transport != "nats" else []
     task_specs = [
         *redis_consumers,
-        watched("alert-evaluator", _EVALUATOR_STALE_SECONDS, lambda beat: run_alert_evaluator(reader, writer, beat)),
         watched("anomaly-detector", _ANOMALY_STALE_SECONDS, lambda beat: run_anomaly_job(ch_client, beat)),
         unwatched("forecast-scheduler", lambda: run_forecast_scheduler(reader)),
         unwatched("correlation-analyzer", lambda: run_correlation_analyzer(reader, writer)),

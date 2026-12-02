@@ -37,6 +37,9 @@ _SESSION_SETTINGS = {
     "idle_in_transaction_session_timeout": "60s",
 }
 
+# asyncpg waits a minute by default; the alerting service must notice an unreachable database sooner.
+_CONNECT_TIMEOUT_SECONDS = 10
+
 _engine: AsyncEngine | None = None
 _sessions: async_sessionmaker[AsyncSession] | None = None
 # Shown in pg_stat_activity, so each Maestro process can be told apart there.
@@ -80,7 +83,9 @@ def get_engine() -> AsyncEngine:
         )
         server_settings = {"application_name": _application_name, **_SESSION_SETTINGS}
         _engine = create_async_engine(
-            async_url(settings.database_url), connect_args={"server_settings": server_settings}, **pool_args,
+            async_url(settings.database_url),
+            connect_args={"server_settings": server_settings, "timeout": _CONNECT_TIMEOUT_SECONDS},
+            **pool_args,
         )
         _sessions = async_sessionmaker(_engine, expire_on_commit=False)
     return _engine

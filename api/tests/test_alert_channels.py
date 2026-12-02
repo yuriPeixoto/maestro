@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import alert_evaluator, alert_outbox, alert_store, notification_dispatcher, telegram_dispatcher
+from app.alert_cache import AlertCache
 from app.alert_channels import router
 from app.alert_store import AlertChannel
 from app.config import settings
@@ -208,7 +209,7 @@ class TestOfflineServerNotifies:
             config={"chat_id": "42"}, created_at=_NOW,
         ))
 
-        await alert_evaluator._evaluate_all(clickhouse, clickhouse, RedisHeartbeats(redis))
+        await alert_evaluator._evaluate_all(clickhouse, clickhouse, RedisHeartbeats(redis), AlertCache())
         for task in list(alert_outbox._deliveries):
             await task
 

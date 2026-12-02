@@ -94,6 +94,10 @@ func newNATSBackend(serverID string, opts NATSOptions) (*natsBackend, error) {
 		return nil, fmt.Errorf("nats: jetstream: %w", err)
 	}
 	b.nc, b.js = nc, js
+	if _, err := listenForCommands(nc, serverID); err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("nats: listen for commands: %w", err)
+	}
 
 	if pending := queue.Len(); pending > 0 {
 		log.Printf("info [transport/nats]: %d message(s) left in the buffer by the previous run (%d KB)",

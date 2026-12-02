@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -43,8 +44,17 @@ def _takes(channel: AlertChannel, rule_id: UUID) -> bool:
     return channel.rule_id is None or channel.rule_id == rule_id
 
 
-async def compose(outgoing: list[Outgoing], labels: dict[str, str] | None = None) -> list[Message]:
-    """Group the lines by server and by the channels that take them, keeping their order."""
+# The channels an alert of a server may go to, from the alerting service's cached configuration.
+ChannelsReaching = Callable[[str, int | None], list[AlertChannel]]
+# Keeps a delivery that failed for a retry (app.alert_memory.StateStore.keep_for_retry).
+KeepForRetry = Callable[[UUID, Notification, str], Awaitable[None]]
+
+
+async def compose(
+    outgoing: list[Outgoing], labels: dict[str, str] | None = None, channels_reaching: ChannelsReaching | None = None,
+) -> list[Message]:
+    """Group the lines by server and by the channels that take them, keeping their order.
+    Without `channels_reaching` the channels are read from Postgres."""
     labels = labels or {}
     by_server: dict[str, list[Outgoing]] = defaultdict(list)
     for item in outgoing:
@@ -52,7 +62,10 @@ async def compose(outgoing: list[Outgoing], labels: dict[str, str] | None = None
 
     messages: list[Message] = []
     for server_id, items in by_server.items():
-        channels = await alert_store.channels_reaching(server_id, items[0].group_id)
+        if channels_reaching is None:
+            channels = await alert_store.channels_reaching(server_id, items[0].group_id)
+        else:
+            channels = channels_reaching(server_id, items[0].group_id)
         for channel in channels:
             lines = [item.line for item in items if _takes(channel, item.line.event.rule_id)]
             if not lines:
@@ -62,11 +75,13 @@ async def compose(outgoing: list[Outgoing], labels: dict[str, str] | None = None
     return messages
 
 
-async def deliver(messages: list[Message], writer: ClickHouseWriter) -> None:
+async def deliver(messages: list[Message], writer: ClickHouseWriter, keep_for_retry: KeepForRetry | None = None) -> None:
+    keep = keep_for_retry or notification_retries.schedule
+
     async def one(message: Message) -> None:
         result = await dispatch_one(message.channel, message.notification, writer)
         if not result.ok:
-            await notification_retries.schedule(message.channel.channel_id, message.notification, result.error)
+            await keep(message.channel.channel_id, message.notification, result.error)
 
     outcomes = await asyncio.gather(*[one(m) for m in messages], return_exceptions=True)
     for message, outcome in zip(messages, outcomes):
@@ -77,9 +92,15 @@ async def deliver(messages: list[Message], writer: ClickHouseWriter) -> None:
             )
 
 
-async def send(outgoing: list[Outgoing], writer: ClickHouseWriter, labels: dict[str, str] | None = None) -> None:
+async def send(
+    outgoing: list[Outgoing],
+    writer: ClickHouseWriter,
+    labels: dict[str, str] | None = None,
+    channels_reaching: ChannelsReaching | None = None,
+    keep_for_retry: KeepForRetry | None = None,
+) -> None:
     if outgoing:
-        await deliver(await compose(outgoing, labels), writer)
+        await deliver(await compose(outgoing, labels, channels_reaching), writer, keep_for_retry)
 
 
 # Deliveries run beside the evaluation so a slow channel does not hold the cycle.
@@ -87,10 +108,16 @@ async def send(outgoing: list[Outgoing], writer: ClickHouseWriter, labels: dict[
 _deliveries: set[asyncio.Task] = set()
 
 
-def send_soon(outgoing: list[Outgoing], writer: ClickHouseWriter, labels: dict[str, str] | None = None) -> None:
+def send_soon(
+    outgoing: list[Outgoing],
+    writer: ClickHouseWriter,
+    labels: dict[str, str] | None = None,
+    channels_reaching: ChannelsReaching | None = None,
+    keep_for_retry: KeepForRetry | None = None,
+) -> None:
     if not outgoing:
         return
-    task = asyncio.create_task(send(list(outgoing), writer, labels))
+    task = asyncio.create_task(send(list(outgoing), writer, labels, channels_reaching, keep_for_retry))
     _deliveries.add(task)
     task.add_done_callback(_finished)
 

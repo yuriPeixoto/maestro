@@ -2,7 +2,7 @@
 # Production runs on a bare-metal server via systemd — see docs/deployment.md.
 #
 # Usage:
-#   docker compose up                  # core stack (postgres, redis, nats, clickhouse, api, worker, ingest, frontend)
+#   docker compose up                  # core stack (postgres, redis, nats, clickhouse, api, worker, ingest, alerts, frontend)
 #   docker compose up -d postgres      # just Postgres, for the API tests (see api/tests/conftest.py)
 #   docker compose up -d nats-streams  # just NATS with its streams (docs/nats.md)
 #   docker compose --profile demo up   # core stack + demo data seeder
@@ -75,9 +75,10 @@ services:
     entrypoint: ["sh", "-c"]
     command:
       - >-
-        sh /deploy/nats/check-permissions.sh dev-a /nats-dev/dev-a.nk dev-b &&
-        sh /deploy/nats/check-permissions.sh dev-b /nats-dev/dev-b.nk dev-a &&
+        sh /deploy/nats/check-permissions.sh dev-a /nats-dev/dev-a.nk dev-b /nats-dev/admin.nk &&
+        sh /deploy/nats/check-permissions.sh dev-b /nats-dev/dev-b.nk dev-a /nats-dev/admin.nk &&
         sh /deploy/nats/check-maestro-users.sh /nats-dev/maestro-worker.nk /nats-dev/maestro-api.nk
+        /nats-dev/maestro-alerts.nk /nats-dev/maestro-watchdog.nk
     environment:
       NATS_URL: nats://nats:4222
     volumes:
@@ -173,7 +174,7 @@ services:
       - ./api:/app   # live reload via --reload in CMD
       - nats-dev:/nats-dev:ro
 
-  # Stream consumers, alert evaluator and scheduled jobs. One instance only.
+  # Redis stream consumers and scheduled jobs. One instance only.
   worker:
     build:
       context: ./api
@@ -192,6 +193,23 @@ services:
     environment: *api-environment
     depends_on: *api-depends-on
     volumes: *api-volumes
+
+  # Alerting service: judges the rules and sends the notifications; keeps going on its cached
+  # configuration when Postgres is down (the cache file survives restarts in alerts-cache).
+  alerts:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.alert_service"]
+    environment:
+      <<: *api-environment
+      MAESTRO_NATS_ALERTS_NKEY_FILE: /nats-dev/maestro-alerts.nk
+      MAESTRO_ALERTS_CACHE_FILE: /var/lib/maestro/alerts/cache.json
+    depends_on: *api-depends-on
+    volumes:
+      - ./api:/app
+      - nats-dev:/nats-dev:ro
+      - alerts-cache:/var/lib/maestro/alerts
 
   frontend:
     build:
@@ -228,3 +246,4 @@ volumes:
   postgres-data:
   nats-data:
   nats-dev:
+  alerts-cache:

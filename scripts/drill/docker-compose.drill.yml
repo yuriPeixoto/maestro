@@ -1,0 +1,91 @@
+# Local failure drill only (docs/deployment.md, "Failure drill"). Adds, on top of docker-compose.yml:
+#   agent-dev       the real agent as server dev-a, publishing to NATS only
+#   fake-telegram   prints every message instead of sending it (scripts/drill/fake-telegram.py)
+#   watchdog-api    a watchdog in the API host's place: watches the alerting service and NATS
+#   watchdog-nats   a watchdog in the NATS host's place: watches the API and dev-a's heartbeat
+# and points the alerting service at fake-telegram, with its /health on :8021.
+#
+#   docker compose -f docker-compose.yml -f scripts/drill/docker-compose.drill.yml up -d
+#   docker compose -f docker-compose.yml -f scripts/drill/docker-compose.drill.yml logs -f fake-telegram
+#
+# Paths are relative to the project directory (the first file's).
+
+x-watchdog: &watchdog
+  image: golang:1.27-alpine
+  working_dir: /src
+  command: ["go", "run", "./cmd/watchdog"]
+  volumes:
+    - ./agent:/src:ro
+    - nats-dev:/nats-dev:ro
+    - drill-go-cache:/root/.cache/go-build
+    - drill-go-mod:/go/pkg/mod
+  depends_on:
+    nats-streams:
+      condition: service_completed_successfully
+    fake-telegram:
+      condition: service_started
+
+services:
+  alerts:
+    environment:
+      MAESTRO_TELEGRAM_API_URL: http://fake-telegram:8080
+      MAESTRO_TELEGRAM_BOT_TOKEN: alerts
+      MAESTRO_TELEGRAM_DEFAULT_CHAT_ID: "-100"
+      MAESTRO_ALERTS_HEALTH_LISTEN: ":8021"
+      # The agent below sends to NATS only; the alerting host has no Redis.
+      MAESTRO_TRANSPORT: nats
+
+  fake-telegram:
+    image: python:3.14-alpine
+    command: ["python", "-u", "/drill/fake-telegram.py"]
+    volumes:
+      - ./scripts/drill:/drill:ro
+
+  agent-dev:
+    image: golang:1.27-alpine
+    working_dir: /src
+    command: ["go", "run", "./cmd/agent"]
+    environment:
+      MAESTRO_SERVER_ID: dev-a
+      MAESTRO_TRANSPORT: nats
+      MAESTRO_NATS_URL: nats://nats:4222
+      MAESTRO_NATS_NKEY_FILE: /nats-dev/dev-a.nk
+      MAESTRO_NATS_BUFFER_DIR: /tmp/maestro-buffer
+      MAESTRO_HEARTBEAT_INTERVAL: 10s
+    volumes:
+      - ./agent:/src:ro
+      - nats-dev:/nats-dev:ro
+      - drill-go-cache:/root/.cache/go-build
+      - drill-go-mod:/go/pkg/mod
+    depends_on:
+      nats-streams:
+        condition: service_completed_successfully
+
+  watchdog-api:
+    <<: *watchdog
+    environment:
+      WATCHDOG_TARGETS: "alerts=http://alerts:8021/health,nats=nats:"
+      WATCHDOG_NATS_URL: nats://nats:4222
+      WATCHDOG_NATS_NKEY_FILE: /nats-dev/maestro-watchdog.nk
+      TELEGRAM_API_URL: http://fake-telegram:8080
+      TELEGRAM_BOT_TOKEN: watchdog-api
+      TELEGRAM_CHAT_ID: "-100"
+      WATCHDOG_INTERVAL: 10s
+      WATCHDOG_FAILURES: "2"
+
+  watchdog-nats:
+    <<: *watchdog
+    environment:
+      WATCHDOG_TARGETS: "api=http://api:8000/health,dev-a=heartbeat:dev-a"
+      WATCHDOG_NATS_URL: nats://nats:4222
+      WATCHDOG_NATS_NKEY_FILE: /nats-dev/maestro-watchdog.nk
+      WATCHDOG_HEARTBEAT_MAX_AGE: 1m
+      TELEGRAM_API_URL: http://fake-telegram:8080
+      TELEGRAM_BOT_TOKEN: watchdog-nats
+      TELEGRAM_CHAT_ID: "-100"
+      WATCHDOG_INTERVAL: 10s
+      WATCHDOG_FAILURES: "2"
+
+volumes:
+  drill-go-cache:
+  drill-go-mod:

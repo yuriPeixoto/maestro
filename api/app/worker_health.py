@@ -1,7 +1,7 @@
 """How each Maestro process's tasks are doing, passed to the API through Postgres (ADR-015).
 
-The worker and the ingest process each write their task reports to `process_health` every few
-seconds. The API's /health reads them: a process whose report is missing or too old is down or
+The worker, the ingest process and the alerting service each write their task reports to
+`process_health` every few seconds. The API's /health reads them: a process whose report is missing or too old is down or
 stuck, and /health answers 503 just as it does for a stalled task. Postgres rather than NATS,
 because /health already depends on it and a NATS outage must not read as a dead worker.
 """
@@ -30,13 +30,15 @@ STALE_AFTER_SECONDS = PUBLISH_INTERVAL_SECONDS * 3
 
 WORKER_PROCESS = "worker"
 INGEST_PROCESS = "ingest"
+ALERTS_PROCESS = "alerts"
 
 
 def expected_processes() -> list[str]:
-    """The processes this installation runs, from MAESTRO_TRANSPORT: the ingest process reads NATS."""
+    """The processes this installation runs: the worker and the alerting service always, the
+    ingest process when MAESTRO_TRANSPORT reads NATS."""
     if settings.transport == "redis":
-        return [WORKER_PROCESS]
-    return [WORKER_PROCESS, INGEST_PROCESS]
+        return [WORKER_PROCESS, ALERTS_PROCESS]
+    return [WORKER_PROCESS, INGEST_PROCESS, ALERTS_PROCESS]
 
 
 @dataclass(frozen=True)
