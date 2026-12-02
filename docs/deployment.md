@@ -173,7 +173,9 @@ delivery history.
 What a cycle has to say about one server goes out as one message per channel. A firing alert repeats at its
 rule's "repeat after" interval until someone (an operator or an admin) acknowledges it; it then stays open
 without repeating. A metric that stops arriving puts its rule in "no data", said once, unless the server has no
-heartbeat at all. A delivery that fails is tried again after 1, 2, 4, 8, 16 and 32 minutes and then given up,
+heartbeat at all. When a server comes back, a metric that stopped during the outage has 3 minutes to arrive again
+before its "no data" is told, so a metric sent once a minute is not reported missing. Identical lines (the warning
+and critical rules of one metric going quiet) appear once in a message. A delivery that fails is tried again after 1, 2, 4, 8, 16 and 32 minutes and then given up,
 with a line in the alerting service's log; the screen shows what is waiting (ADR-014).
 
 A silence (with a deadline and a reason) or a maintenance window (once, or weekly at a local time) keeps alerts

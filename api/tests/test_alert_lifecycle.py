@@ -115,9 +115,12 @@ async def _item(rule_id):
     return item
 
 
-async def _cycle_of(rule_id, clickhouse: _ClickHouse, quiet: QuietNow | None = None, offline: set[str] | None = None):
+async def _cycle_of(
+    rule_id, clickhouse: _ClickHouse, quiet: QuietNow | None = None, offline: set[str] | None = None,
+    returned_at: dict[str, datetime] | None = None,
+):
     """Judge one rule once; the lines it would send are in the returned cycle."""
-    cycle = alert_evaluator._Cycle(quiet or QuietNow(), {}, offline or set())
+    cycle = alert_evaluator._Cycle(quiet or QuietNow(), {}, offline or set(), returned_at=returned_at or {})
     await alert_evaluator._evaluate_rule(await _item(rule_id), clickhouse, clickhouse, _Redis(), cycle)
     return cycle
 
@@ -248,6 +251,58 @@ class TestNoData:
         clickhouse.value = 50.0
         assert _kinds(await _cycle_of(rule.rule_id, clickhouse)) == []  # the chat never heard it was missing
 
+    @pytest.mark.asyncio
+    async def test_after_the_server_returns_a_metric_that_arrives_in_time_was_never_missing(self, postgres):
+        rule = await alert_store.create_rule(_rule(metric="disk_usage_percent"))
+        clickhouse = _ClickHouse(value=None)
+        await _cycle_of(rule.rule_id, clickhouse, offline={_SERVER})
+        back = {_SERVER: _now()}
+
+        # Back, but the disk metric (every 60 s) has not arrived yet: nothing is said.
+        assert _kinds(await _cycle_of(rule.rule_id, clickhouse, returned_at=back)) == []
+        clickhouse.value = 50.0
+        assert _kinds(await _cycle_of(rule.rule_id, clickhouse, returned_at=back)) == []
+        assert (await _item(rule.rule_id)).state.notified_state is None
+
+    @pytest.mark.asyncio
+    async def test_a_metric_still_missing_after_the_grace_is_told_since_the_outage(self, postgres):
+        rule = await alert_store.create_rule(_rule(metric="disk_usage_percent"))
+        clickhouse = _ClickHouse(value=None)
+        await _cycle_of(rule.rule_id, clickhouse, offline={_SERVER})
+        async with db.session() as s:  # the outage began 10 minutes ago
+            await s.execute(text("UPDATE alert_state SET changed_at = now() - interval '10 minutes' WHERE rule_id = :r"),
+                            {"r": rule.rule_id})
+        back = {_SERVER: _now() - alert_evaluator.NO_DATA_GRACE_AFTER_RETURN - timedelta(seconds=1)}
+
+        cycle = await _cycle_of(rule.rule_id, clickhouse, returned_at=back)
+
+        assert _kinds(cycle) == [KIND_NO_DATA]
+        said = cycle.outgoing[0].line.text
+        assert "desde que o servidor ficou sem sinal" in said
+        assert "silêncio" not in said
+
+    @pytest.mark.asyncio
+    async def test_a_no_data_that_began_after_the_return_is_not_held(self, postgres):
+        rule = await alert_store.create_rule(_rule())
+        back = {_SERVER: _now() - timedelta(minutes=1)}
+
+        cycle = await _cycle_of(rule.rule_id, _ClickHouse(value=None), returned_at=back)
+
+        assert _kinds(cycle) == [KIND_NO_DATA]
+
+
+class TestReturns:
+    def test_a_return_is_only_what_this_evaluator_saw(self):
+        returns = alert_evaluator._Returns()
+        start = _now()
+
+        assert returns.note([_SERVER], set(), start) == {}  # online since we started: not "just back"
+        returns.note([_SERVER], {_SERVER}, start + timedelta(minutes=1))
+        back = start + timedelta(minutes=2)
+        assert returns.note([_SERVER], set(), back) == {_SERVER: back}
+        assert returns.note([_SERVER], set(), back + timedelta(minutes=1)) == {_SERVER: back}
+        assert returns.note([_SERVER], set(), back + alert_evaluator.RETURN_MEMORY + timedelta(seconds=1)) == {}
+
 
 class TestQuietEnds:
     @pytest.mark.asyncio
@@ -370,6 +425,34 @@ class TestGrouping:
         assert by[(only_disk.channel_id, _SERVER)].text == "disk"
         assert by[(everything.channel_id, "db-1")].text == "db"
         assert len(messages) == 3
+
+    @pytest.mark.asyncio
+    async def test_identical_lines_are_said_once_and_still_logged_per_alert(self, postgres):
+        await server_store.register_servers([_SERVER])
+        await _channel(scope=SCOPE_GLOBAL, server_id=None)
+        warning, critical = uuid4(), uuid4()
+        outgoing = [
+            _out(warning, "⚪ Disco parou", kind=KIND_NO_DATA),
+            _out(critical, "⚪ Disco parou", kind=KIND_NO_DATA),
+            _out(uuid4(), "⚪ Memória parou", kind=KIND_NO_DATA),
+        ]
+
+        [message] = await alert_outbox.compose(outgoing)
+
+        assert message.notification.text.splitlines()[1:] == ["⚪ Disco parou", "⚪ Memória parou"]
+        assert message.notification.text.splitlines()[0].startswith("📣 2 ")
+        assert len(message.notification.lines) == 3
+
+    @pytest.mark.asyncio
+    async def test_two_identical_lines_alone_are_one_plain_line(self, postgres):
+        await server_store.register_servers([_SERVER])
+        await _channel(scope=SCOPE_GLOBAL, server_id=None)
+
+        [message] = await alert_outbox.compose([
+            _out(uuid4(), "🟢 Disco voltou", kind=KIND_DATA_BACK), _out(uuid4(), "🟢 Disco voltou", kind=KIND_DATA_BACK),
+        ])
+
+        assert message.notification.text == "🟢 Disco voltou"
 
     @pytest.mark.asyncio
     async def test_the_history_keeps_one_row_per_alert_of_a_grouped_message(self, postgres, monkeypatch):
