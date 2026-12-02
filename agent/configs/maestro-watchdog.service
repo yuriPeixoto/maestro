@@ -6,6 +6,9 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/maestro/watchdog.env
+# For nats: and heartbeat: targets: hands the maestro-watchdog seed (root, 0600) to this unprivileged
+# service as $CREDENTIALS_DIRECTORY/nats.nk, where the watchdog looks for it.
+#LoadCredential=nats.nk:/etc/maestro/nats-watchdog.nk
 ExecStart=/usr/local/bin/maestro-watchdog
 Restart=always
 RestartSec=10

@@ -18,7 +18,7 @@ import contextlib
 import logging
 import signal
 
-from app import audit, db, heartbeats, nats_client, worker_health
+from app import alert_evaluator, alert_health, audit, db, heartbeats, nats_client, worker_health
 from app.alert_cache import AlertCache
 from app.alert_evaluator import EVAL_INTERVAL_SECONDS, run_alert_evaluator
 from app.clickhouse import ClickHouseReader, ClickHouseWriter, create_client
@@ -58,6 +58,8 @@ async def run_alert_service(stop: asyncio.Event) -> None:
     # own changes, signed like the worker's in the audit log.
     audit.set_actor(audit.WORKER_ACTOR)
     db.check_database_url(settings.database_url)
+    if settings.alerts_health_listen:
+        alert_health.parse_listen(settings.alerts_health_listen)  # a typo fails at start, not later
     cache = AlertCache(settings.alerts_cache_file)
     await _start_cache(cache)
     ch_client = await create_client()
@@ -78,6 +80,13 @@ async def run_alert_service(stop: asyncio.Event) -> None:
         ), name="config-listener"),
         asyncio.create_task(worker_health.publish_forever(PROCESS, registry), name="health-publisher"),
     ]
+    if settings.alerts_health_listen:
+        tasks.append(asyncio.create_task(
+            alert_health.serve(
+                settings.alerts_health_listen, registry, heartbeats.ping_nats, alert_evaluator.postgres_reachable,
+            ),
+            name="health-endpoint",
+        ))
     logger.info("alert_service: started")
 
     try:

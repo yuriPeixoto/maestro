@@ -75,8 +75,8 @@ services:
     entrypoint: ["sh", "-c"]
     command:
       - >-
-        sh /deploy/nats/check-permissions.sh dev-a /nats-dev/dev-a.nk dev-b &&
-        sh /deploy/nats/check-permissions.sh dev-b /nats-dev/dev-b.nk dev-a &&
+        sh /deploy/nats/check-permissions.sh dev-a /nats-dev/dev-a.nk dev-b /nats-dev/admin.nk &&
+        sh /deploy/nats/check-permissions.sh dev-b /nats-dev/dev-b.nk dev-a /nats-dev/admin.nk &&
         sh /deploy/nats/check-maestro-users.sh /nats-dev/maestro-worker.nk /nats-dev/maestro-api.nk
         /nats-dev/maestro-alerts.nk /nats-dev/maestro-watchdog.nk
     environment:

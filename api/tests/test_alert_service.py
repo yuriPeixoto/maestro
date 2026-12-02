@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ import httpx
 import pytest
 from sqlalchemy import select, text
 
-from app import alert_cache, alert_config, alert_evaluator, alert_outbox, alert_service, alert_store, db
+from app import alert_cache, alert_config, alert_evaluator, alert_health, alert_outbox, alert_service, alert_store, db
 from app import maintenance, notification_dispatcher, silences, telegram_dispatcher
 from app.alert_cache import AlertCache, listen_dsn
 from app.alert_config import AlertConfig, MaintenanceSpan, Snapshot, state_key
@@ -26,6 +27,7 @@ from app.delivery import Notification
 from app.models import AlertStateRow, NotificationRetryRow
 from app.rule_scope import SCOPE_GLOBAL, SCOPE_GROUP, SCOPE_SERVER, Place
 from app.silences import Silence
+from app.task_health import TaskRegistry
 
 _UTC = timezone.utc
 _SERVER = "web-1"
@@ -472,3 +474,70 @@ def test_the_telegram_address_can_point_at_a_test_server(monkeypatch):
     monkeypatch.setattr(settings, "telegram_bot_token", "1:tok")
 
     assert telegram_dispatcher._send_url() == "http://fake-telegram:8080/bot1:tok/sendMessage"
+
+
+# ── The service's own /health ────────────────────────────────────────────────
+
+class TestHealthEndpoint:
+    def test_listen_values(self):
+        assert alert_health.parse_listen("10.0.0.10:8021") == ("10.0.0.10", 8021)
+        assert alert_health.parse_listen(":8021") == ("0.0.0.0", 8021)
+        for bad in ("8021", "host:", "host:99999", "host:port"):
+            with pytest.raises(ValueError):
+                alert_health.parse_listen(bad)
+
+    @staticmethod
+    def _registry(beat: bool = True) -> TaskRegistry:
+        registry = TaskRegistry()
+        registry.register("alert-evaluator", stale_after_seconds=150)
+        registry.mark_running("alert-evaluator")
+        if beat:
+            registry.beat("alert-evaluator")
+        return registry
+
+    @staticmethod
+    async def _ok() -> None:
+        return None
+
+    @staticmethod
+    async def _down() -> None:
+        raise ConnectionError("nats down")
+
+    @pytest.mark.asyncio
+    async def test_postgres_down_is_reported_but_the_service_is_healthy(self):
+        status, body = await alert_health.report(self._registry(), self._ok, lambda: False)
+
+        assert status == 200
+        assert body["dependencies"] == {"nats": "ok", "postgres": "down"}
+
+    @pytest.mark.asyncio
+    async def test_without_nats_or_a_working_evaluator_it_cannot_alert(self):
+        assert (await alert_health.report(self._registry(), self._down, lambda: True))[0] == 503
+        registry = self._registry()
+        registry.mark_stopped("alert-evaluator", restarting=True)
+        assert (await alert_health.report(registry, self._ok, lambda: True))[0] == 503
+
+    @pytest.mark.asyncio
+    async def test_the_endpoint_answers_over_http(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        task = asyncio.create_task(alert_health.serve(f"127.0.0.1:{port}", self._registry(), self._ok, lambda: None))
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                for _ in range(50):
+                    try:
+                        resp = await client.get("/health")
+                        break
+                    except httpx.ConnectError:
+                        await asyncio.sleep(0.05)
+                missing = await client.get("/other")
+                posted = await client.post("/health")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert resp.status_code == 200
+        assert resp.json()["dependencies"] == {"nats": "ok"}
+        assert [t["name"] for t in resp.json()["tasks"]] == ["alert-evaluator"]
+        assert (missing.status_code, posted.status_code) == (404, 405)

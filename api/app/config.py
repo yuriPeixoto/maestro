@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     # Alerting service: its copy of the alert configuration and the last alert state, read when it
     # starts without Postgres (app.alert_cache). Empty keeps it in memory only.
     alerts_cache_file: str = "/var/lib/maestro/alerts/cache.json"
+    # host:port where the alerting service answers GET /health itself, for a watchdog on another
+    # host (app.alert_health). Empty: no endpoint.
+    alerts_health_listen: str = ""
 
     # Installation name shown in the interface; empty hides it
     client_name: str = ""

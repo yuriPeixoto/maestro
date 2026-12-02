@@ -14,6 +14,18 @@ import (
 	"github.com/yuriPeixoto/maestro/agent/internal/watchdog"
 )
 
+// timeoutChecker bounds each NATS check by WATCHDOG_TIMEOUT, as the HTTP client does for URLs.
+type timeoutChecker struct {
+	checker watchdog.Checker
+	timeout time.Duration
+}
+
+func (t timeoutChecker) Check(ctx context.Context, target watchdog.Target) watchdog.Result {
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	return t.checker.Check(ctx, target)
+}
+
 func main() {
 	settings, err := watchdog.LoadSettings(os.Getenv)
 	if err != nil {
@@ -22,7 +34,16 @@ func main() {
 
 	client := &http.Client{Timeout: settings.Timeout}
 	notifier := watchdog.Telegram{Client: client, Token: settings.TelegramToken, ChatID: settings.TelegramChat}
-	dog := watchdog.New(settings.Config, watchdog.HTTPChecker{Client: client}, notifier, time.Now, log.Printf)
+	checker := watchdog.RoutingChecker{HTTP: watchdog.HTTPChecker{Client: client}}
+	if settings.NATS != nil {
+		natsChecker, err := watchdog.NewNATSChecker(*settings.NATS, time.Now)
+		if err != nil {
+			log.Fatalf("error: %v", err)
+		}
+		defer natsChecker.Close()
+		checker.NATS = timeoutChecker{natsChecker, settings.Timeout}
+	}
+	dog := watchdog.New(settings.Config, checker, notifier, time.Now, log.Printf)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

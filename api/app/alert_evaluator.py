@@ -81,6 +81,14 @@ _OPERATORS: dict[str, Callable[[float, float], bool]] = {
 _CALM = "calm"
 
 
+# Whether the last cycle reached Postgres; None before the first cycle. For app.alert_health.
+_postgres_reachable: bool | None = None
+
+
+def postgres_reachable() -> bool | None:
+    return _postgres_reachable
+
+
 async def run_alert_evaluator(
     reader: ClickHouseReader,
     writer: ClickHouseWriter,
@@ -93,6 +101,7 @@ async def run_alert_evaluator(
     there. Without it: from the cached configuration and the state last read, in memory
     (app.alert_memory), written back once Postgres answers again.
     """
+    global _postgres_reachable
     beats = heartbeats.source()
     lock = db.AdvisoryLock(EVALUATOR_LOCK_KEY)
     standing_by = False
@@ -104,7 +113,9 @@ async def run_alert_evaluator(
             try:
                 # A dropped network can leave the lock's connection hanging rather than failing.
                 held = await asyncio.wait_for(lock.hold(), timeout=LOCK_CHECK_TIMEOUT_SECONDS)
+                _postgres_reachable = True
             except Exception as exc:
+                _postgres_reachable = False
                 if memory is None:
                     logger.warning("alert_evaluator: Postgres unreachable (%s); judging from the cached configuration", exc)
                     memory = MemoryStates(cache.states)
