@@ -53,7 +53,14 @@ from app.config import settings
 from app.default_rules import ensure_global_default_rules
 from app.heartbeats import HeartbeatSource
 from app.delivery import KIND_DATA_BACK, KIND_FIRING, KIND_NO_DATA, KIND_REMINDER, KIND_RESOLVED, Line
-from app.notification_text import alert_text, data_back_text, late_suffix, no_data_text, reminder_text
+from app.notification_text import (
+    alert_text,
+    data_back_text,
+    late_suffix,
+    no_data_text,
+    offline_suffix,
+    reminder_text,
+)
 from app.quiet import QuietNow
 from app.rule_values import HEARTBEAT_AGE_METRIC, current_rule_value, heartbeat_age_seconds
 
@@ -66,6 +73,12 @@ MAINTENANCE_EXTEND_SECONDS = 3600
 # A metric missing now is "no data" only if the server sent it in this lookback: one never
 # collected (a typo in the rule, a metric this agent does not send) has nothing that stopped.
 NO_DATA_LOOKBACK = timedelta(hours=24)
+# A server that comes back after having no heartbeat sends some metrics only a minute or so later
+# (disk, every 60 s). A "no data" that began during the outage waits this long after the return:
+# if the metric arrives meanwhile, the channels never hear of it; if not, it is told then.
+NO_DATA_GRACE_AFTER_RETURN = timedelta(minutes=3)
+# How long a return is remembered, for the suffix of a "no data" told after the grace.
+RETURN_MEMORY = timedelta(hours=1)
 
 # Advisory lock key of the evaluator ("maestro" + 0x01): one evaluator works at a time.
 EVALUATOR_LOCK_KEY = 0x6D61657374726F01
@@ -169,7 +182,43 @@ class _Cycle:
     outgoing: list[Outgoing] = field(default_factory=list)
     # Where state changes go: Postgres, or memory while Postgres is away.
     store: StateStore = field(default_factory=PostgresStates)
+    # When each server that this evaluator saw without a heartbeat started sending one again.
+    returned_at: dict[str, datetime] = field(default_factory=dict)
 
+    def began_while_offline(self, server_id: str, state: AlertState) -> datetime | None:
+        """When the server came back, if this "no data" began before that (the outage explains it)."""
+        returned = self.returned_at.get(server_id)
+        if returned is None or state.changed_at is None or state.changed_at >= returned:
+            return None
+        return returned
+
+
+class _Returns:
+    """Which servers came back from having no heartbeat, and when, as this evaluator saw it.
+
+    Kept in memory: after a restart nothing counts as just back, which only means a "no data"
+    from before the restart is announced as it was before this existed.
+    """
+
+    def __init__(self) -> None:
+        self._offline: set[str] = set()
+        self._returned_at: dict[str, datetime] = {}
+
+    def note(self, server_ids: list[str], offline: set[str], now: datetime) -> dict[str, datetime]:
+        for server_id in server_ids:
+            if server_id in offline:
+                self._offline.add(server_id)
+                self._returned_at.pop(server_id, None)
+            elif server_id in self._offline:
+                self._offline.discard(server_id)
+                self._returned_at[server_id] = now
+        for server_id, at in list(self._returned_at.items()):
+            if now - at > RETURN_MEMORY:
+                del self._returned_at[server_id]
+        return dict(self._returned_at)
+
+
+_returns = _Returns()
 
 _last_housekeeping: float | None = None
 
@@ -220,7 +269,11 @@ async def _evaluate_all(
     now = _now()
     items = await alert_store.with_states(config.rules_for(server_ids))
     cache.remember(items)
-    cycle = _Cycle(config.quiet_at(now), config.labels_of(server_ids), await _offline_servers(beats, server_ids, now))
+    offline = await _offline_servers(beats, server_ids, now)
+    cycle = _Cycle(
+        config.quiet_at(now), config.labels_of(server_ids), offline,
+        returned_at=_returns.note(server_ids, offline, now),
+    )
     await _judge(items, reader, writer, beats, cycle)
     alert_outbox.send_soon(cycle.outgoing, writer, cycle.labels, config.channels_reaching)
     notification_retries.run_soon(writer)
@@ -237,8 +290,10 @@ async def _evaluate_from_cache(
     config = cache.config
     now = _now()
     items = memory.items(config.rules_for(server_ids))
+    offline = await _offline_servers(beats, server_ids, now)
     cycle = _Cycle(
-        config.quiet_at(now), config.labels_of(server_ids), await _offline_servers(beats, server_ids, now), store=memory,
+        config.quiet_at(now), config.labels_of(server_ids), offline, store=memory,
+        returned_at=_returns.note(server_ids, offline, now),
     )
     await _judge(items, reader, writer, beats, cycle)
     alert_outbox.send_soon(cycle.outgoing, writer, cycle.labels, config.channels_reaching, memory.keep_for_retry)
@@ -414,7 +469,12 @@ def _line(
         kind = _change_kind(told, now_is)
         text = _change_text(kind, event, label)
         if state.changed_at is not None and state.changed_at < now:
-            text += late_suffix((now - state.changed_at).total_seconds())
+            seconds_ago = (now - state.changed_at).total_seconds()
+            # Held back because the server had no heartbeat, or by a silence or maintenance.
+            if kind == KIND_NO_DATA and cycle.began_while_offline(server_id, state) is not None:
+                text += offline_suffix(seconds_ago)
+            else:
+                text += late_suffix(seconds_ago)
         return Line(kind, text, event), state.state
     if state.state == STATE_FIRING and _reminder_due(rule, state, now):
         open_since = state.last_fired_at or state.changed_at or now
@@ -434,6 +494,10 @@ async def _announce(
         return
     if state.state == STATE_NO_DATA and server_id in cycle.offline:
         return
+    if state.state == STATE_NO_DATA and _heard(state.notified_state) != STATE_NO_DATA:
+        returned = cycle.began_while_offline(server_id, state)
+        if returned is not None and now - returned < NO_DATA_GRACE_AFTER_RETURN:
+            return
     found = _line(item, state, value, event, cycle, now)
     if found is None:
         return

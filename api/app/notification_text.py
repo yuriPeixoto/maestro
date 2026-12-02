@@ -21,6 +21,7 @@ _TEXTS: dict[str, dict[str, str]] = {
         "data_back": "🟢 Voltou a chegar em {server}: {metric}",
         "reminder_suffix": ", há {minutes} min",
         "late_suffix": " · há {minutes} min, durante um silêncio ou manutenção",
+        "offline_suffix": " · há {minutes} min, desde que o servidor ficou sem sinal",
         "acknowledged": "👀 {user} reconheceu: {severity} em {server}: {metric}",
         "acknowledged_no_data": "👀 {user} reconheceu: sem dados em {server}: {metric}",
         "grouped": "📣 {count} avisos de {server}:",
@@ -44,6 +45,7 @@ _TEXTS: dict[str, dict[str, str]] = {
         "data_back": "🟢 Arriving again on {server}: {metric}",
         "reminder_suffix": ", for {minutes} min",
         "late_suffix": " · {minutes} min ago, during a silence or maintenance",
+        "offline_suffix": " · {minutes} min ago, since the server went silent",
         "acknowledged": "👀 {user} acknowledged: {severity} on {server}: {metric}",
         "acknowledged_no_data": "👀 {user} acknowledged: no data on {server}: {metric}",
         "grouped": "📣 {count} alerts on {server}:",
@@ -130,6 +132,11 @@ def reminder_text(event: AlertEvent, open_seconds: float, label: str | None = No
 def late_suffix(seconds_ago: float) -> str:
     """For a change announced only now, because a silence or maintenance held it back."""
     return _texts()["late_suffix"].format(minutes=_minutes(seconds_ago))
+
+
+def offline_suffix(seconds_ago: float) -> str:
+    """For a "no data" announced only now, because its server had no heartbeat when it began."""
+    return _texts()["offline_suffix"].format(minutes=_minutes(seconds_ago))
 
 
 def acknowledged_text(event: AlertEvent, user: str, label: str | None = None) -> str:

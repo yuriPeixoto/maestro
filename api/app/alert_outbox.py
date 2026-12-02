@@ -1,7 +1,8 @@
 """What the channels hear: the lines of one cycle, one message per server and channel.
 
 A burst on one server (disk, memory and CPU crossing together, or every metric going
-quiet at once) is one message with a line each, not one message per rule. A channel
+quiet at once) is one message with a line each, not one message per rule. Identical lines
+(two rules of one metric going quiet) appear once. A channel
 gets only the lines of the rules it takes. A delivery that fails is kept for a retry
 (app.notification_retries).
 """
@@ -70,7 +71,10 @@ async def compose(
             lines = [item.line for item in items if _takes(channel, item.line.event.rule_id)]
             if not lines:
                 continue
-            text = grouped_text(server_id, [line.text for line in lines], labels.get(server_id))
+            # "No data" and "arriving again" do not name the severity, so the warning and critical
+            # rules of one metric read the same: say it once. The delivery log keeps every line.
+            texts = list(dict.fromkeys(line.text for line in lines))
+            text = grouped_text(server_id, texts, labels.get(server_id))
             messages.append(Message(channel, Notification.of_lines(server_id, lines, text)))
     return messages
 

@@ -10,6 +10,14 @@ history.
 
 ## [Unreleased]
 
+### Fixed
+- A "no data" that began while its server had no heartbeat was announced when the server came back, with the text
+  "during a silence or maintenance", and followed by "arriving again" a minute later. It now waits 3 minutes after
+  the return: a metric that arrives meanwhile is never announced as missing, and one still missing is told "since
+  the server went silent".
+- The warning and critical rules of one metric produced two identical "no data" (or "arriving again") lines in one
+  message; identical lines now appear once. The delivery history still has one row per alert.
+
 ### Added
 - NATS JetStream as the coming transport (ADR-015): subjects `maestro.ingest.<server>.metrics|logs|events|heartbeat`
   and `maestro.cmd.<server>`, four streams with age and size caps, and one NKey per server that may only publish

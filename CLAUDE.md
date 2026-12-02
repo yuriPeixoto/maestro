@@ -76,11 +76,14 @@ turns 0.2.0's per-server copies into them. `alert_channels.py` and `alerts.py` k
 `scoped_alerts.py` takes the place in the request. `silences.py`, `maintenance.py` (weekly windows written ahead
 into `maintenance_occurrences`, an exclusion constraint refuses overlaps) and `quiet.py`: while quiet, the
 evaluator records but does not send. The alert cycle (ADR-014): states are FIRING, NO_DATA (the metric stopped
-arriving; not sent while the server has no heartbeat) or calm; `alert_state.notified_state` is what the channels
+arriving; not sent while the server has no heartbeat, nor in the 3 minutes after it returns if it began during
+the outage, so a metric that arrives a minute late is never announced as missing; told after that with "since the
+server went silent") or calm; `alert_state.notified_state` is what the channels
 last heard, and the evaluator announces whenever it differs from the state and nothing is quiet (so a change held
 back by a silence is told when it ends), writing it with a compare-and-set before queuing the line. A firing alert
 repeats every `cooldown_minutes` until acknowledged (`open_alerts.py`, `alerts.acknowledge`). ML rules fire on an
-anomaly episode open for 5+ minutes. `alert_outbox.py` sends one message per server and channel per cycle;
+anomaly episode open for 5+ minutes. `alert_outbox.py` sends one message per server and channel per cycle, saying identical lines once (the
+log keeps one row per alert);
 `notification_retries.py` retries failed deliveries (1 to 32 minutes, then gives up) and drops a retry whose
 alerts changed since. Telegram goes straight to the Bot API (`MAESTRO_TELEGRAM_API_URL` is changed only by tests
 and the drill). `notification_dispatcher.py` writes one `notification_log` row per delivery and alert.
@@ -231,9 +234,6 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every PR and on `main`.
   Postgres already down and no cache file) may repeat a message the channels already had; write-back logs it.
 - While Postgres is away nobody can acknowledge, and a server seen for the first time is judged by global rules.
 - The NATS host's loss stops ingestion for every server; the agents' disk buffers hold it until NATS returns.
-- A "no data" held back while its server had no heartbeat is announced when the server returns, with the text
-  "during a silence or maintenance"; and two rules with the same metric (disk warning and critical) read as two
-  identical lines.
 - The 0.1.0 alert tables in ClickHouse (`alert_rules`, `alert_channels`) and Redis keys (`maestro:alert_state:*`,
   `maestro:default_rules_applied`) are no longer read; they stay until an installation has run 0.2.0 for a while.
 - No URL routing in the frontend (view state lives in `useState`), so alerts cannot deep-link to a chart.
