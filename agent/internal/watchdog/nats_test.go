@@ -2,6 +2,7 @@ package watchdog
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -232,5 +233,18 @@ func TestLoadSettingsWithNATSTargets(t *testing.T) {
 	env["WATCHDOG_NATS_URL"] = ""
 	if s, err := LoadSettings(getenv); err != nil || s.NATS != nil {
 		t.Fatalf("http only: %+v %v", s.NATS, err)
+	}
+}
+
+func TestDescribeNATSErrorNamesDialFailures(t *testing.T) {
+	_, err := net.Dial("tcp", "127.0.0.1:1")
+	if err == nil {
+		t.Skip("something listens on port 1")
+	}
+	if got := describeNATSError(err); got != "connection refused" {
+		t.Fatalf("got %q", got)
+	}
+	if got := describeNATSError(&net.DNSError{Err: "no such host", Name: "nats", IsNotFound: true}); got != "unknown host" {
+		t.Fatalf("got %q", got)
 	}
 }

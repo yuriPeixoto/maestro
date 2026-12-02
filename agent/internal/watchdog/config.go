@@ -18,7 +18,9 @@ type Settings struct {
 	Timeout       time.Duration
 	TelegramToken string
 	TelegramChat  string
-	Announce      bool
+	// Empty means the public Bot API; only a test points it elsewhere.
+	TelegramAPIURL string
+	Announce       bool
 	// Set when a target is checked through NATS.
 	NATS *NATSOptions
 }
@@ -54,8 +56,9 @@ func LoadSettings(getenv func(string) string) (Settings, error) {
 		return Settings{}, err
 	}
 	s := Settings{
-		TelegramToken: strings.TrimSpace(getenv("TELEGRAM_BOT_TOKEN")),
-		TelegramChat:  strings.TrimSpace(getenv("TELEGRAM_CHAT_ID")),
+		TelegramToken:  strings.TrimSpace(getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramChat:   strings.TrimSpace(getenv("TELEGRAM_CHAT_ID")),
+		TelegramAPIURL: strings.TrimSpace(getenv("TELEGRAM_API_URL")),
 	}
 	s.Targets = targets
 	s.Texts = TextsFor(getenv("WATCHDOG_LANGUAGE"))

@@ -33,7 +33,9 @@ func main() {
 	}
 
 	client := &http.Client{Timeout: settings.Timeout}
-	notifier := watchdog.Telegram{Client: client, Token: settings.TelegramToken, ChatID: settings.TelegramChat}
+	notifier := watchdog.Telegram{
+		Client: client, Token: settings.TelegramToken, ChatID: settings.TelegramChat, BaseURL: settings.TelegramAPIURL,
+	}
 	checker := watchdog.RoutingChecker{HTTP: watchdog.HTTPChecker{Client: client}}
 	if settings.NATS != nil {
 		natsChecker, err := watchdog.NewNATSChecker(*settings.NATS, time.Now)

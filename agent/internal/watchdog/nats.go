@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -156,6 +157,12 @@ func describeNATSError(err error) string {
 		return "stream not found"
 	case errors.Is(err, jetstream.ErrJetStreamNotEnabled), errors.Is(err, nats.ErrJetStreamNotEnabled):
 		return "JetStream not enabled"
+	case errors.Is(err, io.EOF), errors.Is(err, nats.ErrConnectionClosed):
+		return "connection closed"
+	}
+	// Dial errors: the same names as for URLs, without the error text (it repeats the address).
+	if detail := describeTransportError(context.Background(), err); detail != "no answer" {
+		return detail
 	}
 	return "error"
 }
