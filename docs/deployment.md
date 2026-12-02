@@ -72,13 +72,15 @@ or print the SQL and run it yourself in a SQL client (it includes the `alembic_v
 .venv/bin/alembic upgrade head --sql > maestro-schema.sql
 ```
 
-The API and the worker refuse to start while the database is behind the code, naming both revisions.
+The API, the worker and the ingest process refuse to start while the database is behind the code, naming both
+revisions; so does the alerting service when it reaches Postgres at start.
 
-Each Maestro connection names itself in `pg_stat_activity` (`maestro-api`, `maestro-worker`,
-`maestro-import`) and runs with `statement_timeout` 15 s, `lock_timeout` 5 s and
-`idle_in_transaction_session_timeout` 60 s, so a stuck query never holds a shared database. The worker's
-alert evaluator also keeps one idle connection holding an advisory lock: a second worker's evaluator stands by
-instead of judging the same rules.
+Each Maestro connection names itself in `pg_stat_activity` (`maestro-api`, `maestro-worker`, `maestro-ingest`,
+`maestro-alerts`, `maestro-alerts-listen`, `maestro-import`) and runs with `statement_timeout` 15 s,
+`lock_timeout` 5 s and `idle_in_transaction_session_timeout` 60 s, so a stuck query never holds a shared
+database; connecting gives up after 10 s. The alerting service keeps two idle connections: one holds an advisory
+lock, so a second alerting service stands by instead of judging the same rules, and one LISTENs for
+configuration changes (`maestro_alert_config`, sent by triggers from Alembic 0007).
 
 ## 2. ClickHouse
 
@@ -159,7 +161,7 @@ Rules, channels and where each alert stands live in Postgres; what fired and eve
 ClickHouse (`alert_events`, `notification_log`). A rule is set for every server, a server group or one server;
 per metric and severity a server is judged by the most specific one, and a rule switched off on a server or group
 silences the inherited one there (ADR-013). Five default rules for every server are stored once, when the
-worker first runs: no heartbeat for `MAESTRO_OFFLINE_THRESHOLD_SECONDS`, disk at the attention and critical
+alerting service first runs: no heartbeat for `MAESTRO_OFFLINE_THRESHOLD_SECONDS`, disk at the attention and critical
 limits, and memory and CPU (5-minute average) at the critical limit. The limits are the
 `MAESTRO_HEALTH_*_PERCENT` ones, so a rule fires when the dashboard changes colour. They are editable, and a
 deleted one is not recreated.
@@ -172,7 +174,7 @@ What a cycle has to say about one server goes out as one message per channel. A 
 rule's "repeat after" interval until someone (an operator or an admin) acknowledges it; it then stays open
 without repeating. A metric that stops arriving puts its rule in "no data", said once, unless the server has no
 heartbeat at all. A delivery that fails is tried again after 1, 2, 4, 8, 16 and 32 minutes and then given up,
-with a line in the worker's log; the screen shows what is waiting (ADR-014).
+with a line in the alerting service's log; the screen shows what is waiting (ADR-014).
 
 A silence (with a deadline and a reason) or a maintenance window (once, or weekly at a local time) keeps alerts
 from being sent; the rules are still judged and the events recorded, and what changed meanwhile is announced
@@ -184,12 +186,17 @@ A server is named by the hostname its agent reports, which stays its identity in
 log. An admin may give it a shared label (shown beside the hostname in notifications, too) and a group; each
 account may give it a nickname that only its own screens show.
 
-For Telegram, create a bot with @BotFather and add it to the chat that should receive the alerts, then set:
+For Telegram, create a bot of your own with @BotFather and add it to the group that should receive the alerts (a
+group, so people can be invited later; its chat id is a negative number), then set, wherever the alerting
+service and the API run:
 
 ```bash
 MAESTRO_TELEGRAM_BOT_TOKEN=          # only here, never in a channel's config
 MAESTRO_TELEGRAM_DEFAULT_CHAT_ID=    # used by channels created with an empty chat id
 ```
+
+Messages go straight to the Bot API (`https://api.telegram.org`), with no other service in between. The
+watchdogs can use the same bot and group.
 
 E-mail channels need the `MAESTRO_SMTP_*` settings; without them the type is not offered. Notification
 texts are in Portuguese by default; set `MAESTRO_NOTIFICATION_LANGUAGE=en` for English.
@@ -205,22 +212,25 @@ since the last level shift; CPU and memory capacity is the daily 5-minute peak a
 `MAESTRO_HEALTH_*_CRITICAL_PERCENT` limits. The reasons and the measurements are in
 [ADR-010](adrs/010-ml-measured.md); rerun them on your own data with `python -m app.ml.evaluation`.
 
-Maestro runs as up to three processes from the same code and `.env`:
+Maestro runs as up to four processes from the same code:
 
 - **API** (`uvicorn app.main:app`): HTTP only. Accounts and login lockouts are in Postgres; only the
   throttle for names that match no account is kept in memory, per process.
-- **Worker** (`python -m app.worker`): the Redis stream consumers, the alert evaluator and the scheduled jobs
-  (features, anomaly detection, forecasts, correlation, vulnerability scan). Run exactly one: a second worker
-  would evaluate every alert twice. CPU-heavy ML work runs in a child process with a lower priority (`nice`),
-  so the consumers keep their pace while a model trains. With `MAESTRO_TRANSPORT=nats` it reads no Redis stream.
+- **Worker** (`python -m app.worker`): the Redis stream consumers and the scheduled jobs (features, anomaly
+  detection, forecasts, correlation, vulnerability scan). Run exactly one: the consumers share one consumer name.
+  CPU-heavy ML work runs in a child process with a lower priority (`nice`), so the consumers keep their pace while
+  a model trains. With `MAESTRO_TRANSPORT=nats` it reads no Redis stream.
 - **Ingest** (`python -m app.ingest`), with `MAESTRO_TRANSPORT` `nats` or `both`: the NATS consumers. Metrics and
   logs go to ClickHouse, the agents' events (registration, OS packages, database connections) to Postgres. It
   needs ClickHouse, Postgres and NATS but not Redis, so it can run on the API host or on the NATS host.
+- **Alerting service** (`python -m app.alert_service`): judges the rules and sends the notifications (see
+  [below](#the-alerting-service)). Run one, preferably on the NATS host, so alerts survive the loss of the API host.
 
 ```bash
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 .venv/bin/python -m app.worker
 .venv/bin/python -m app.ingest
+.venv/bin/python -m app.alert_service
 ```
 
 With the agents on `both`, the same message reaches the worker through Redis and the ingest process through NATS;
@@ -230,7 +240,69 @@ the same rows.
 
 Each process writes how its tasks are doing to Postgres every 15 seconds, and the API's `/health` includes them:
 a process that stopped, or whose event loop is blocked, turns `/health` into a 503 with `worker: down` (or
-`ingest: down`) within 45 seconds.
+`ingest: down`, `alerts: down`) within 45 seconds.
+
+### The alerting service
+
+`python -m app.alert_service` evaluates every rule every 30 seconds and sends the notifications. It needs
+ClickHouse (rule values and the alert history), NATS (the servers' last heartbeats, as the `maestro-alerts`
+user) and Postgres, but no Redis and nothing on the API host, so it runs best next to NATS: losing the API host
+then still produces the "no signal" alert for it.
+
+It keeps judging while **Postgres** is unreachable:
+
+- Rules, channels, silences, maintenance windows, server groups and labels are a cache, reloaded as soon as
+  Postgres notifies a change (whoever made it, the dashboard or a SQL client), after a reconnection and every 10
+  minutes. The cache, with the alert state last read, is also written to `MAESTRO_ALERTS_CACHE_FILE`, so the
+  service starts from it when Postgres is down at that moment.
+- Without Postgres the alert state is kept in memory and failed deliveries wait there. When Postgres answers
+  again, each alert that changed is written back unless its row changed meanwhile, which wins and is logged.
+  Acknowledging an alert needs the API, so it waits for Postgres too.
+- A server seen for the first time while Postgres is away is judged by the global rules only.
+
+On the NATS host, with its own `.env` (no Redis, nothing of the API's):
+
+```env
+MAESTRO_DATABASE_URL=postgresql://maestro_app:CHANGE_ME@db-host:5432/maestro
+MAESTRO_CLICKHOUSE_HOST=clickhouse-host
+MAESTRO_CLICKHOUSE_USER=maestro_app
+MAESTRO_CLICKHOUSE_PASSWORD=CHANGE_ME_USE_A_STRONG_PASSWORD
+MAESTRO_TRANSPORT=nats                                     # heartbeats from NATS only
+MAESTRO_NATS_URL=tls://nats-host:4222
+MAESTRO_NATS_CA_FILE=/etc/maestro/tls/ca.crt
+MAESTRO_NATS_ALERTS_NKEY_FILE=/etc/maestro/nats-alerts.nk  # seed of maestro-alerts
+MAESTRO_ALERTS_CACHE_FILE=/var/lib/maestro/alerts/cache.json
+MAESTRO_ALERTS_HEALTH_LISTEN=nats-host:8021                # for the watchdog on the API host; empty = off
+MAESTRO_TELEGRAM_BOT_TOKEN=
+MAESTRO_TELEGRAM_DEFAULT_CHAT_ID=
+```
+
+The API host's `.env` keeps `MAESTRO_TRANSPORT` as the agents use it: its `/health` expects an `alerts` report
+wherever the service runs.
+
+`GET /health` on `MAESTRO_ALERTS_HEALTH_LISTEN` is answered by the service itself, without Postgres, in the shape
+of the API's: 503 only when it cannot alert (its evaluator is down or stale, or NATS is unreachable); Postgres
+being down is listed and still answers 200. Let only the watching host reach that port.
+
+Run one alerting service. A second one stands by behind the advisory lock while Postgres is up, but without
+Postgres there is no lock, and both would send.
+
+### Failure drill
+
+`scripts/drill/docker-compose.drill.yml` adds to the development stack the real agent (as `dev-a`, NATS only), a
+fake Telegram that prints every message and two watchdogs, one in each host's place:
+
+```bash
+D="docker compose -f docker-compose.yml -f scripts/drill/docker-compose.drill.yml"
+$D up -d api worker ingest alerts fake-telegram agent-dev watchdog-api watchdog-nats
+$D logs -f fake-telegram
+```
+
+Stop `api worker ingest agent-dev` (the API host is gone): the alerting service sends "no signal" for `dev-a`,
+and the NATS-side watchdog reports the API and `dev-a`'s heartbeat. Stop `alerts nats` (the NATS host is gone):
+the API-side watchdog reports both. Stop `postgres agent-dev`: the alerting service still sends, and writes the
+state back when Postgres returns. The alerts need a Telegram channel; a global one with an empty chat id uses the
+fake group.
 
 ### Accounts
 
@@ -372,8 +444,8 @@ Configure it in `/etc/maestro/agent.yaml`, starting from
 
 ## 7. Process manager
 
-Keep the API, the worker, the ingest process (when the agents use NATS) and the agent running with whatever
-the host already uses.
+Keep the API, the worker, the ingest process (when the agents use NATS), the alerting service and the agent
+running with whatever the host already uses.
 
 ### systemd
 
@@ -426,6 +498,28 @@ WantedBy=multi-user.target
 ```
 
 ```ini
+# /etc/systemd/system/maestro-alerts.service — on the NATS host, with that host's .env
+[Unit]
+Description=Maestro alerting service
+After=network-online.target maestro-nats.service
+Wants=network-online.target
+
+[Service]
+User=maestro
+WorkingDirectory=/opt/maestro/api
+EnvironmentFile=/etc/maestro/alerts.env
+ExecStart=/opt/maestro/api/.venv/bin/python -m app.alert_service
+StateDirectory=maestro/alerts
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`StateDirectory=` creates `/var/lib/maestro/alerts` for the cache file, owned by the service user.
+
+```ini
 # /etc/systemd/system/maestro-agent.service
 [Unit]
 Description=Maestro Agent
@@ -470,6 +564,16 @@ autorestart=true
 stopasgroup=true
 killasgroup=true
 
+; Only where the alerting service runs on the API host (it belongs next to NATS, section 3)
+[program:maestro-alerts]
+command=/opt/maestro/api/.venv/bin/python -m app.alert_service
+directory=/opt/maestro/api
+user=maestro
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+
 [program:maestro-agent]
 command=/opt/maestro/agent/maestro-agent --config /etc/maestro/agent.yaml
 environment=PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -506,6 +610,8 @@ stopwaitsecs=15
    version without the worker, add its service first (section 7): the API no longer runs the background tasks.
    Coming from 0.3.x to read NATS: create the consumers and Maestro's NATS users first (docs/nats.md), set
    `MAESTRO_TRANSPORT=both` and the `MAESTRO_NATS_*` settings, and add the ingest service.
+   Coming from 0.3.x, the worker no longer judges alerts: start the alerting service (section 3) in the same
+   update, or nothing is sent. Apply Alembic 0007 (its triggers) before it starts.
 
 ## Verifying
 
@@ -516,14 +622,20 @@ curl -s http://127.0.0.1:8000/health
 ```
 
 `/health` needs no login. It answers 200 with `"status": "healthy"` only when Redis, ClickHouse, Postgres (and
-NATS, when `MAESTRO_TRANSPORT` reads it) respond, every expected process (the worker, and the ingest process
-when the agents use NATS) published its report in the last 45 seconds, and every watched task (the stream
-consumers and the alert evaluator) finished a cycle recently; otherwise 503 with `"unhealthy"`. The `tasks` list
-shows each process (`worker`, `ingest`) followed by its background tasks as `ok`, `starting`, `stale`
+NATS, when `MAESTRO_TRANSPORT` reads it) respond, every expected process (the worker, the alerting service, and
+the ingest process when the agents use NATS) published its report in the last 45 seconds, and every watched task
+(the stream consumers and the alert evaluator) finished a cycle recently; otherwise 503 with `"unhealthy"`. The
+`tasks` list shows each process (`worker`, `ingest`, `alerts`) followed by its background tasks as `ok`, `starting`, `stale`
 (alive but not completing cycles, such as consumers whose inserts keep failing) or `down`, with its restart
 count. A task that crashes is restarted with a growing pause. Messages are acked only after they are
 written, so a ClickHouse outage delays data instead of losing it: Redis keeps them in the consumer group's
 pending list, NATS hands them back to the consumer with a growing delay.
+
+On the NATS host, the alerting service answers for itself (when `MAESTRO_ALERTS_HEALTH_LISTEN` is set):
+
+```bash
+curl -s http://nats-host:8021/health
+```
 
 In ClickHouse, as `default`, confirm that data is arriving and that the API connects as `maestro_app`:
 

@@ -15,24 +15,25 @@ Files in `deploy/nats/`:
 | File | What it is |
 |------|------------|
 | `nats-server.conf.example` | Server configuration (TLS, JetStream limits, `include users.conf`) |
-| `render-users.sh` | Writes `users.conf` from public keys: the operator, `maestro-worker`, `maestro-api` and one user per server |
+| `render-users.sh` | Writes `users.conf` from public keys: the operator, Maestro's users (`maestro-worker`, `maestro-api`, `maestro-alerts`, `maestro-watchdog`) and one user per server |
 | `streams/*.json` | The four streams: `MAESTRO_METRICS`, `MAESTRO_LOGS`, `MAESTRO_EVENTS`, `MAESTRO_HEARTBEAT` |
 | `consumers/*.json` | The ingest process's durable consumers, named `<STREAM>.<consumer>.json` |
 | `create-streams.sh` | Creates the streams and consumers that do not exist yet (never edits one) |
-| `check-permissions.sh` | Checks, from a monitored server, that its credential reaches only its own subjects |
-| `check-maestro-users.sh` | Checks that `maestro-worker` and `maestro-api` reach only what they need |
+| `check-permissions.sh` | Checks, from a monitored server, that its credential reaches only its own subjects and can answer, not send, commands |
+| `check-maestro-users.sh` | Checks that Maestro's four users reach only what they need |
 | `maestro-nats.service` | systemd unit, runs as the `maestro` user |
 
 ## Local development
 
 ```bash
 docker compose up -d nats-streams        # nats-keys -> nats -> nats-streams
-docker compose run --rm nats-check       # permission check: dev-a and dev-b, then maestro-worker and maestro-api
+docker compose run --rm nats-check       # permission check: dev-a and dev-b (with a command answered), then Maestro's users
 ```
 
-`nats-keys` generates fresh NKeys into the `nats-dev` volume on first start (operator `admin`, Maestro's
-`maestro-worker` and `maestro-api`, and the fake servers `dev-a`, `dev-b`). A volume made before Maestro's users
-existed keeps its old keys: drop it with `docker compose down -v` (or `docker volume rm maestro_nats-dev`). The development server has the same accounts, permissions and streams as production, without TLS,
+`nats-keys` generates NKeys into the `nats-dev` volume (operator `admin`, Maestro's `maestro-worker`,
+`maestro-api`, `maestro-alerts` and `maestro-watchdog`, and the fake servers `dev-a`, `dev-b`). It keeps the seeds
+a volume already has and adds the ones a newer version needs; restart the `nats` service afterwards
+(`docker compose restart nats`) so it loads the new users file. The development server has the same accounts, permissions and streams as production, without TLS,
 on host port `14222` (`NATS_HOST_PORT`). `docker compose down -v` drops the keys and the stored messages.
 
 ## Production
@@ -64,6 +65,8 @@ github.com/nats-io/nkeys/nk@latest`, or the `natsio/nats-box` image):
 nk -gen user > admin.nk
 nk -gen user > maestro-worker.nk  # the worker and ingest processes
 nk -gen user > maestro-api.nk     # the API
+nk -gen user > maestro-alerts.nk  # the alerting service
+nk -gen user > maestro-watchdog.nk  # the watchdogs (same seed on each watching host)
 nk -gen user > web-1.nk
 nk -inkey web-1.nk -pubout        # the public key, for users.conf
 ```
@@ -77,13 +80,13 @@ your password manager. Never commit one; `*.nk` is in `.gitignore`. The public k
 install -d -m 750 -o root -g maestro /etc/maestro/nats
 install -d -m 750 -o maestro -g maestro /var/lib/maestro/nats
 install -m 640 -o root -g maestro nats-server.conf /etc/maestro/nats/nats-server.conf
-sh render-users.sh "$(nk -inkey admin.nk -pubout)"   "maestro-worker=$(nk -inkey maestro-worker.nk -pubout)" "maestro-api=$(nk -inkey maestro-api.nk -pubout)"   "web-1=$(nk -inkey web-1.nk -pubout)" > users.conf
+sh render-users.sh "$(nk -inkey admin.nk -pubout)"   "maestro-worker=$(nk -inkey maestro-worker.nk -pubout)" "maestro-api=$(nk -inkey maestro-api.nk -pubout)"   "maestro-alerts=$(nk -inkey maestro-alerts.nk -pubout)" "maestro-watchdog=$(nk -inkey maestro-watchdog.nk -pubout)"   "web-1=$(nk -inkey web-1.nk -pubout)" > users.conf
 install -m 640 -o root -g maestro users.conf /etc/maestro/nats/users.conf
 nats-server --config /etc/maestro/nats/nats-server.conf -t     # syntax check
 ```
 
 The server name in `render-users.sh` is the server id its agent reports (its hostname), lowercase, with no dots.
-`maestro-worker` and `maestro-api` are Maestro's own users, not servers.
+`maestro-worker`, `maestro-api`, `maestro-alerts` and `maestro-watchdog` are Maestro's own users, not servers.
 Set `max_file_store` below the disk's free space: it is the ceiling for the whole server, and the streams'
 own limits (`max_bytes`) add up to less.
 
@@ -107,13 +110,14 @@ From the monitored server, with its own seed and the CA certificate:
 NATS_URL=tls://<nats-host>:4222 NATS_CA=ca.crt sh check-permissions.sh web-1 web-1.nk web-2
 ```
 
-Every line must read `ok`: publishing to its own subjects is allowed, the neighbour's subjects and the JetStream
-API are refused with a permissions violation.
+Every line must read `ok`: publishing to its own subjects is allowed, the neighbour's subjects, its own command
+subject and the JetStream API are refused with a permissions violation. On the NATS host, with the operator's seed
+as a fourth argument, it also checks that the server can answer a command.
 
 For Maestro's own users, from a host with both seeds:
 
 ```bash
-NATS_URL=tls://<nats-host>:4222 NATS_CA=ca.crt sh check-maestro-users.sh maestro-worker.nk maestro-api.nk
+NATS_URL=tls://<nats-host>:4222 NATS_CA=ca.crt sh check-maestro-users.sh   maestro-worker.nk maestro-api.nk maestro-alerts.nk maestro-watchdog.nk
 ```
 
 Asking a consumer for a message, as the check does, may deliver one without acking it: it comes back after the
@@ -190,7 +194,8 @@ of them. Metrics and logs are written once even when the same message also arriv
 `both`) or is delivered again; events keep the newest by the time the agent sent them.
 
 Heartbeats have no consumer. The worker reads each server's last one from `MAESTRO_HEARTBEAT` with a direct get
-(as `maestro-worker`), and so does the API (as `maestro-api`), with `MAESTRO_TRANSPORT` `nats` or `both`.
+(as `maestro-worker`), and so do the API (as `maestro-api`) and the alerting service (as `maestro-alerts`), with
+`MAESTRO_TRANSPORT` `nats` or `both`, and the watchdogs' `heartbeat:` targets (as `maestro-watchdog`).
 
 The permissions in `users.conf`:
 
@@ -198,6 +203,20 @@ The permissions in `users.conf`:
 |------|-------------|---------------|
 | `maestro-worker` | `$JS.API.CONSUMER.MSG.NEXT` and `$JS.ACK` of its three consumers; stream info and direct get of `MAESTRO_HEARTBEAT` | `_INBOX_maestro-worker.>` |
 | `maestro-api` | stream info and direct get of `MAESTRO_HEARTBEAT` | `_INBOX_maestro-api.>` |
+| `maestro-alerts` | stream info and direct get of `MAESTRO_HEARTBEAT` | `_INBOX_maestro-alerts.>` |
+| `maestro-watchdog` | stream info and direct get of `MAESTRO_HEARTBEAT` | `_INBOX_maestro-watchdog.>` |
 
-Neither publishes data, lists or manages streams and consumers, or reads another stream. A consumer that has to
+None of them publishes data or commands, lists or manages streams and consumers, or reads another stream. A consumer that has to
 change is changed by the operator, with the `nats` CLI, as a stream is.
+
+## Commands
+
+Each agent listens on `maestro.cmd.<server>` for requests from Maestro (request/reply, never stored). It runs only
+actions from a closed list in its code, never a command line, and the list is **empty**: every request is
+answered `{"ok": false, "error": "not allowed", "id": ...}` and logged on the agent with the action, the id and who
+asked. The body is `{"id": "...", "action": "...", "requested_by": "..."}`.
+
+A server's credential hears only its own subject and answers through `allow_responses` (one reply, within a
+minute); it cannot publish a command, not even to itself. None of Maestro's users may publish commands yet:
+the user that will send them comes with the first allowed action, together with the roles and the audit entry
+that decide who may ask for it.
