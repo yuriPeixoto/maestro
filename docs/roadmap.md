@@ -1,129 +1,97 @@
-# Maestro — Product Roadmap
+# Maestro — Roadmap
 
-> **Platform**: On-premise observability for engineering teams.
-> **Architecture**: Go Agent → Redis Streams → Python FastAPI → ClickHouse → React Frontend.
+> **Platform**: on-premise observability. Data never leaves the monitored infrastructure.
+> **Architecture**: Go agent → NATS JetStream (Redis Streams until 1.0.0) → ingest → ClickHouse; configuration and
+> state in Postgres; a separate alerting service; React dashboard.
 
----
-
-## Phase 1 — Foundation: Data Pipeline ✅
-
-**Goal**: Working end-to-end pipeline from agent to ClickHouse. No frontend yet. Verifiable via API.
-
-| # | Title | Description |
-|---|-------|-------------|
-| 1 | Go agent: metric collection | Implement metric collection with configurable sampling rates using gopsutil (CPU 5s, memory 15s, disk I/O 5s, disk space 60s, network 5s, process count 30s) |
-| 2 | Go agent: local ring buffer | Implement local ring buffer for Redis unavailability to prevent data loss during outages |
-| 3 | Go agent: heartbeat mechanism | Implement heartbeat emission at 30s interval, distinct from metric payloads |
-| 4 | Go agent: metric naming convention | Enforce Prometheus-style metric naming convention (snake_case, e.g. cpu_usage_percent) across all collected metrics |
-| 5 | ClickHouse: schema design | Define and create schema with MergeTree, partitioning by month, sort key (server_id, metric_name, timestamp), 90-day TTL, LowCardinality for metric names |
-| 6 | FastAPI: Redis Streams consumer | Implement Redis Streams consumer that reads metric batches from the agent and writes them to ClickHouse |
-| 7 | FastAPI: heartbeat tracking | Implement heartbeat tracking — detect servers offline when no heartbeat received for more than 90s |
-| 8 | FastAPI: metric query REST API | Implement REST API endpoints for querying metrics (last N minutes per server/metric combination) |
-| 9 | Docs: ADRs 004–007 | Write ADR-004 (ClickHouse schema), ADR-005 (ML phased approach), ADR-006 (Frontend stack), ADR-007 (Alerting pipeline) |
+The roadmap is organised by release. Each release has a
+[milestone](https://github.com/yuriPeixoto/maestro/milestones) with its issues and pull requests; dates are not
+promised. What shipped is in [CHANGELOG.md](../CHANGELOG.md).
 
 ---
 
-## Phase 2 — Dashboard & Basic Alerting ✅
+## Shipped
 
-**Goal**: Working frontend with real data + static threshold alerting.
+| Release | Theme | Highlights |
+|---------|-------|------------|
+| 0.1.0 | Foundation | Hourly rollup and codecs in ClickHouse, a separate worker, ML measured and replaced by a seasonal baseline (ADR-010), versioning and "what's new" notes |
+| 0.2.0 | Postgres and accounts | Accounts, roles (`viewer`, `operator`, `admin`), audit log by trigger, temporary passwords; alert rules, channels and state moved to Postgres (ADR-011, ADR-012) |
+| 0.3.0 | Alert scopes and cycle | Global, group and server rules, silences, maintenance windows, server labels and nicknames (ADR-013); acknowledgement, reminders, "no data", grouped messages, retried deliveries (ADR-014) |
+| 0.3.1 | Fixes | Adopted defaults keep the alert cycle, audit targets as they were, the worker signed as Maestro |
 
-| # | Title | Description |
-|---|-------|-------------|
-| 1 | Frontend: project setup | Bootstrap Vite + React + TypeScript + Tailwind + TanStack Query + Zustand + charts (shipped with Apache ECharts, see ADR-006 amendment) |
-| 2 | Frontend: server list view | Implement server list view showing online/offline status derived from heartbeat data |
-| 3 | Frontend: per-server metric dashboard | Implement per-server dashboard with time-series charts for CPU, memory, disk, and network |
-| 4 | Frontend: metric summary cards | Implement metric summary cards showing current values and trend indicators (up/down/stable) |
-| 5 | Alerting: static threshold rules engine | Implement configurable static threshold rules per metric per server |
-| 6 | Alerting: deduplication and cooldown | Implement alert deduplication and cooldown mechanism (one alert per event, not per data point) |
-| 7 | Alerting: webhook notification channel | Implement webhook notification channel for alert delivery |
-| 8 | Demo: realistic data seeder | Implement data seeder with configurable patterns, seasonality, and injected anomalies for demos |
+Before releases had numbers, the project went through five phases (data pipeline, dashboard and basic alerting, ML,
+capacity planning, production hardening). Their issues are in the closed `Phase` milestones.
 
 ---
 
-## Phase 3 — ML Intelligence ✅
+## 0.4.0 — NATS in parallel (merged, release pending installation)
 
-**Goal**: Replace static thresholds with ML-powered dynamic anomaly detection.
+Milestone: [0.4.0](https://github.com/yuriPeixoto/maestro/milestone/7)
 
-| # | Title | Description |
-|---|-------|-------------|
-| 1 | Feature engineering pipeline | Build rolling mean/std (5m), rate of change, cyclic hour encoding (sin/cos), day-of-week, and is_weekend features |
-| 2 | Isolation Forest model | Train multivariate anomaly detection model per server using scikit-learn Isolation Forest. Replaced in 2026-11 by the seasonal baseline, see ADR-010 |
-| 3 | Dynamic alert thresholds | Replace static threshold rules with ML anomaly score-based alert triggers |
-| 4 | ML model persistence | Implement save/load for trained models using pickle with metadata versioning |
-| 5 | River integration | Integrate River (online ML) for streaming dynamic threshold updates as new data accumulates. Removed in 2026-11, see the ADR-005 update |
-| 6 | Dashboard: anomaly visualization | Highlight anomalous data points on metric charts with anomaly score overlay |
-
----
-
-## Phase 4 — Capacity Planning & Ecosystem ✅
-
-**Goal**: Predictive forecasting and deploy correlation (the Orquestra integration moved to Phase 6).
-
-| # | Title | Description |
-|---|-------|-------------|
-| 1 | Prophet integration | Implement capacity forecasting for disk, memory, and CPU trends using Prophet (days/weeks ahead). Replaced in 2026-11 by a Theil-Sen disk trend and daily CPU/memory peaks, see ADR-010 |
-| 2 | Forecast dashboard | Build "disk will be full in X days" visual runway charts with forecast data |
-| 3 | Orquestra integration | Moved to Phase 6 (#29) |
-| 4 | Event impact analysis | Before/after comparison of key metrics around a deploy or event, with a t-test (SciPy). Planned with ARIMA/statsmodels, which were not needed |
-| 5 | Notification channels: email and Slack | Add SMTP email and Slack webhook notification channels for alert delivery |
-| 6 | Dashboard: capacity planning panel | Build capacity planning panel with forecast visualization and confidence intervals |
-| 7 | Observability: database connection pool monitoring | Go agent collector for MySQL/MariaDB and PostgreSQL — captures connections by user/state/command, detects long-running connections, alerts on max_connections utilization (#75) |
+| Area | What | PR |
+|------|------|----|
+| Transport | NATS JetStream with TLS, one NKey per server, permissions checked in CI (ADR-015) | #119 |
+| Agent | `transport: redis \| nats \| both`, one id per message, disk queue, registration over NATS (machine authentication) | #120 |
+| Ingest | `app.ingest` with durable pull consumers, once-only writes, heartbeats and process health off Redis | #121 |
+| Alerting | `app.alert_service` on its own host with a cached configuration (`LISTEN/NOTIFY`), cross-host watchdogs, the agent's command channel (every command answered "not allowed") | #122 |
+| Fixes | No "no data" for metrics that arrive just after a server returns; identical lines once | #123 |
 
 ---
 
-## Phase 5 — Production Hardening (current)
+## 1.0.0 — Redis out, install contract
 
-**Goal**: Operational maturity, complete documentation, and production polish.
+Milestone: [1.0.0](https://github.com/yuriPeixoto/maestro/milestone/8). From this release on, installing Maestro is
+Postgres, ClickHouse and NATS, and that stops changing.
 
-| # | Title | Description | Status |
-|---|-------|-------------|--------|
-| 1 | Multi-agent management | Implement server registry with register/deregister support and metadata (hostname, OS, tags) | ✅ Sprint C (#32) |
-| 2 | Agent: graceful shutdown | Implement graceful shutdown in the Go agent with flush of buffered metrics before exit | ✅ Sprint A (#33) |
-| 3 | Agent: YAML config file | Add YAML configuration file support for sampling rates, Redis URL, batch size — no hardcoded values | ✅ Sprint A (#34) |
-| 4 | Performance: ClickHouse tuning | Tune ClickHouse batch insert performance and add connection pooling in FastAPI | ✅ Sprint B (#35) |
-| 5 | Docker Compose: local dev environment | Create full Docker Compose setup covering Redis, ClickHouse, API, and seeder | ✅ Sprint C (#36) |
-| 6 | Security: ClickHouse least-privilege user | Replace default ClickHouse user with dedicated maestro_app user with minimal privileges | ✅ Sprint B (#74) |
-| 7 | Observability: DB connection pool monitoring | Go agent collector for MySQL/MariaDB, PostgreSQL, and ClickHouse — connections by user/state, long-running alerts (#75) | ✅ Sprint D (#75) |
-| 8 | Security: OSV.dev vulnerability alerts | Cross-reference detected runtimes against OSV database and surface CVE alerts in Security view (#73) | ✅ Sprint D (#73) |
-| 9 | Observability: cron job tracking | Execution events, missed-run alerts, and schedule discovery via maestro-cron wrapper (#78) | 🔲 Sprint E |
-| 10 | Documentation: API reference | Deployment guide done; write the complete API reference (#37) | 🔲 Sprint F |
-| 11 | README: architecture diagram and badges | Architecture diagram and CI/version badges; no live demo for now (#38) | ✅ (#96) |
-| 12 | Auth: multi-user accounts | Per-user accounts in SQLite, profile, password reset; flat access, no RBAC (#86) | ✅ (#87) |
-| 13 | CI: GitHub Actions | Go vet/build/test, pytest and frontend build + lint on every PR and on `main` | ✅ (#89) |
-| 14 | Frontend: zero ESLint errors | Fix the existing ESLint errors and make lint blocking in CI (#90) | ✅ |
-| 15 | API: adopt Ruff | Ruff config, auto-fixes, CI step (#91) | 🔲 |
-| 16 | Security: Debian package scan | Agent reports source packages, API matches them against OSV.dev; Apache and OpenSSH in the inventory (#97) | ✅ (#97) |
-| 17 | Auth: forced password change | Mandatory change on first login, login throttling, bulk account seeding (#98) | ✅ (#98) |
-| 18 | Auth: roles, audit log, temporary password | Roles `viewer`/`operator`/`admin`, append-only audit log written by a trigger, deactivation, temporary password from an admin (#99, ADR-012); the Users and audit screens come next | 🔄 API done |
-| 19 | Auth: machine authentication | Credentials for agents and `maestro-cron`; `/agents/register` and `/events` only accept a user JWT today, see ADR-009 | 🔲 Blocks #78, no issue yet |
-
-### Sprint Plan
-
-| Sprint | Issues | Components | Depends on |
-|--------|--------|------------|------------|
-| ✅ A | #33 #34 | Go agent | — |
-| ✅ B | #74 #35 | Python API | — |
-| ✅ C | #36 #32 | Infra + Go + API | #34 ✅ |
-| ✅ D | #73 #75 | Python API / Go agent | #32 (partial) |
-| 🔲 E | #78 | Go + API + Frontend | #32 ✅, machine authentication |
-| 🔲 F | #37 | Docs | all done |
-
-### Also shipped (outside the original phase plan)
-
-| Area | Issues |
-|------|--------|
-| Logs: agent file watcher, ClickHouse table, ingestion consumer, query API, log explorer | #51 #52 #53 #54 |
-| Inventory: detected runtimes and versions per server | #49 |
-| Security: UFW firewall status, top blocked ports, packet counts | #67 |
-| Frontend: i18n (English primary, Portuguese) | #63 |
+| # | Title |
+|---|-------|
+| #124 | Agent: application logs that matter (daily files, multiline, level filter, journald) |
+| #125 | Agent: top processes, periodic inventory and supervisor/systemd services |
+| #126 | Remove Redis, upgrade gopsutil, release binaries with GoReleaser |
 
 ---
 
-## Phase 6 — Integrations
+## 1.1.0 — Cron jobs and log alerts
 
-**Goal**: Connect Maestro to the other tools of the ecosystem.
+Milestone: [1.1.0](https://github.com/yuriPeixoto/maestro/milestone/9)
 
-| # | Title | Description | Status |
-|---|-------|-------------|--------|
-| 1 | Orquestra integration | Send deployment events from Orquestra automatically. Chart annotations and the event API already exist (#29) | 🔲 |
-| 2 | Aegis integration | Log-pattern alert rules and a ticket dispatcher that opens Aegis tickets (#85) | 🔲 |
+| # | Title |
+|---|-------|
+| #78 | Cron job tracking: execution events, missed-run alerts, schedule discovery, Laravel scheduler (ADR-009) |
+| #85 | Aegis integration: log-pattern alert rules and a ticket dispatcher |
+
+---
+
+## Backlog
+
+Milestone: [Backlog](https://github.com/yuriPeixoto/maestro/milestone/10). Accepted, not tied to a release; picked up one
+at a time, usually between releases.
+
+| # | Title |
+|---|-------|
+| #127 | Dashboard: URL routing so alerts deep-link to a chart |
+| #128 | Frontend tests: Vitest for components, Playwright smoke test |
+| #91 | API: adopt Ruff |
+| #129 | Frontend major upgrades: ESLint 10, TypeScript 7, Vite 8, Tailwind 4 |
+| #130 | External checks: HTTP, TCP and certificate expiry |
+| #131 | Maestro observes itself: pipeline metrics and a benchmark |
+| #37 | API reference |
+| #132 | ML: re-run the evaluation bench with 4 weeks and 3 servers |
+| #29 | Orquestra integration: deploy events on the charts |
+| #133 | Showcase: screenshots, static demo and articles |
+| #134 | Redundant alerting: decide on a second evaluator with real data |
+| #135 | Agent: Postgres internals (activity, autovacuum, bloat, top queries) |
+| #136 | ClickHouse migrations: no fixed database name, applied-migrations table |
+| #137 | Cost of Maestro queries on a shared ClickHouse |
+
+---
+
+## Later, if approved
+
+- **Acting on cron jobs.** The command channel exists since 0.4.0 with an empty action list. Allowing actions (run now,
+  pause) is a separate decision: a closed list, no free-form commands, with roles and the audit log.
+
+## Out of scope
+
+OpenTelemetry/OTLP ingestion, eBPF collectors, replacing ClickHouse, rewriting the consumers in Go, a Windows agent and
+a worker pool in the agent. None of them solves a problem Maestro has today; they are revisited when one appears.

@@ -1,0 +1,38 @@
+# Monthly, grouped updates: one pull request per ecosystem, so a single maintainer can keep up.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /agent
+    schedule:
+      interval: monthly
+    labels: ["dependencies", "component:agent"]
+    groups:
+      go:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /api
+    schedule:
+      interval: monthly
+    labels: ["dependencies", "component:api"]
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: monthly
+    labels: ["dependencies", "component:frontend"]
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    labels: ["dependencies", "type:infra"]
+    groups:
+      actions:
+        patterns: ["*"]

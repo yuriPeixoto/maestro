@@ -7,7 +7,7 @@ Born from real on-premise infrastructure pain (no Datadog, no Sentry, no cloud),
 open-source portfolio project. Data never leaves the monitored infrastructure.
 
 Part of a small ecosystem of the author's open-source ops tools: **Orquestra** (deployments) and
-**Aegis** (ticketing) — see Phase 6 issues for the planned integrations.
+**Aegis** (ticketing) — see #29 and #85 for the planned integrations.
 
 ## Architecture
 
@@ -203,11 +203,11 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every PR and on `main`.
   acknowledge, repeat, no data, grouped messages, retried deliveries). 0.2.0 moved accounts, roles, the audit log
   and alerting state to Postgres. Phases 1–4 shipped: data pipeline, dashboard, anomaly detection, capacity planning.
   The ML approach was measured and replaced in 2026-11 (ADR-010).
-- Phase 5 (Production Hardening) open items: #78 (cron job tracking), #37 (API reference),
-  #91 (Ruff for the API).
-- Phase 6 (Integrations): #29 (Orquestra as a deploy event source), #85 (Aegis log-pattern alerts + ticket dispatcher).
-- No public demo. `deploy.yml` targets a server that no longer exists and is
-  disabled on GitHub: merging to `main` deploys nothing. Installations are updated by hand (`docs/deployment.md`).
+- Work is planned by release in GitHub milestones (`0.4.0`, `1.0.0`, `1.1.0`, `Backlog`) and in `docs/roadmap.md`;
+  the old `Phase` milestones are closed. 1.0.0: #124 (logs), #125 (processes and services), #126 (Redis out,
+  GoReleaser). 1.1.0: #78 (cron jobs), #85 (Aegis log-pattern alerts).
+- No public demo and no deploy workflow: merging to `main` deploys nothing. Installations are updated by hand
+  (`docs/deployment.md`).
 - Installation-specific context, when there is any, lives in `CLAUDE.local.md` (not versioned).
 
 ## Known Gaps
@@ -257,7 +257,8 @@ They read this file, so project-specific rules belong here:
 
 ## Key Docs
 
-- `docs/roadmap.md` — phased roadmap with issues per phase
+- `docs/roadmap.md` — roadmap by release, matching the GitHub milestones
+- `CONTRIBUTING.md`, `SECURITY.md` — contribution rules and private vulnerability reports
 - `docs/deployment.md` — bare-metal deployment (systemd), the alerting service, alert channels, `/health`, the failure drill (`scripts/drill/`)
 - `docs/watchdog.md` — the watchdogs: HTTP and NATS targets, one per host watching the other
 - `docs/nats.md` — the NATS server (ADR-015): install, keys, streams, permission check; files in `deploy/nats/`

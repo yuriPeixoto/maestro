@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/yuriPeixoto/maestro/security/advisories/new
+    about: Report security problems privately, not as an issue.
+  - name: Roadmap
+    url: https://github.com/yuriPeixoto/maestro/blob/main/docs/roadmap.md
+    about: What is planned, by release.
