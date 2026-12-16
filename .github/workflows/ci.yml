@@ -1,7 +1,7 @@
 name: CI
 
-# Verificação em todo PR e na main, nos runners do GitHub (gratuitos para repositório público).
-# Independente do deploy.yml (self-hosted), que fica desativado enquanto não houver servidor.
+# Checks on every pull request and on main, on GitHub-hosted runners. There is no deploy workflow:
+# installations are updated by hand (docs/deployment.md).
 on:
   pull_request:
   push:

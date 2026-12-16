@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["type:bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Remove hostnames, IP addresses and secrets from anything you paste.
+        Security problems go through SECURITY.md, not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: From the About screen or the `VERSION` file. Include the agent version if it differs.
+      placeholder: "0.4.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      multiple: true
+      options:
+        - Agent
+        - Watchdog
+        - API
+        - Ingest / worker
+        - Alerting service
+        - Dashboard
+        - NATS setup
+        - Docs
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Steps, configuration (`agent.yaml`, environment variables) and data needed.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from the process logs or the browser console.
+      render: text
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "Debian 13, ClickHouse 25.5, Postgres 16, NATS 2.15, install with supervisor"
